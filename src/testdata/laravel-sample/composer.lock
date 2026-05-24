@@ -1,0 +1,17 @@
+{
+    "_readme": ["test fixture"],
+    "content-hash": "fixture",
+    "packages": [
+        {
+            "name": "laravel/framework",
+            "version": "v11.2.0",
+            "type": "library"
+        },
+        {
+            "name": "monolog/monolog",
+            "version": "3.5.0",
+            "type": "library"
+        }
+    ],
+    "packages-dev": []
+}
