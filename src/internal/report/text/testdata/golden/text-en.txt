@@ -1,0 +1,38 @@
+libscan report
+  scan path: /tmp/repo
+  generated: 2026-05-24T10:00:00Z
+  totals: 3 packages, 2 vulns (CRITICAL=1 HIGH=1 MEDIUM=0 LOW=0 UNKNOWN=0)
+  upgrades available: 0
+  EOL runtimes: 0
+
+VERDICT: [BLOCK]
+Reason: 1 vulnerability at or above CVSS 9.0
+BLOCK: 1 | REVIEW: 2 | SAFE: 3
+
+⚠ manifest not found for /tmp/a
+
+  legend:  ■ CRITICAL  ■ HIGH  ■ MEDIUM  ■ LOW  ■ UNKNOWN
+
+== package-lock.json ==
+┌──────────────────────────────┬────────────┬────────────┬────────────┬────────────────┬────────────────┬───────┬─────┬────────────┐
+│ NAME                         │ CURRENT    │ LATEST     │ SEV / CVES │ EOL / Cycle    │ FIX / RISK     │ EPSS  │ KEV │ DEP        │
+├──────────────────────────────┼────────────┼────────────┼────────────┼────────────────┼────────────────┼───────┼─────┼────────────┤
+│ block-pkg                    │ 1.0.0      │ 2.0.0      │ CRITICAL   │ -              │ 2.0.0          │ 0.42  │ ⚠   │ direct     │
+│                              │            │            │ 1          │ -              │ major          │       │     │            │
+│ review-a                     │ 1.0.0      │ 1.1.0      │ HIGH       │ -              │ 1.1.0          │ n/a   │     │ transit.   │
+│                              │            │            │ 1          │ -              │ minor          │       │     │            │
+│ review-b                     │ 1.0.0      │ 1.0.1      │ -          │ -              │ -              │ n/a   │     │ —          │
+│                              │            │            │ 0          │ -              │ —              │       │     │            │
+└──────────────────────────────┴────────────┴────────────┴────────────┴────────────────┴────────────────┴───────┴─────┴────────────┘
+
+Glossary:
+  SEV — severity (CRITICAL > HIGH > MEDIUM > LOW)
+  FIX — fixed version available upstream
+  EOL — runtime end-of-life
+  EPSS — Exploit Prediction Scoring System (0..1)
+  KEV — CISA Known Exploited Vulnerabilities
+  DEP — direct / transitive dependency
+  RISK — composite risk score (severity + EPSS + KEV)
+  VERDICT — SAFE / REVIEW / BLOCK action recommendation
+
+─── end of report ───
