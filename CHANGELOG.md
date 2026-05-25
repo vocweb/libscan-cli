@@ -7,24 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-- Table layout: three column pairs collapsed into stacked-line single
-  columns to reduce horizontal sprawl while preserving all data.
-  - `SEV` + `CVES` → `SEV / CVES` (severity on line 1, vuln count on line 2)
-  - `EOL` + `Cycle / Latest` → `EOL / Cycle` (EOL status on line 1,
-    runtime cycle on line 2; the per-cycle LatestPatch is dropped — the
-    package-level `LATEST` column already carries the upgrade target)
-  - `FIX` + `RISK` → `FIX / RISK` (fix version on line 1, risk class on line 2)
-- Affects `text`, `docx`, and `pdf` renderers (12 → 9 visible columns).
-  `json` renderer unchanged.
-- New i18n keys: `table.col.sevCves`, `table.col.eolCycle`,
-  `table.col.fixRisk` in `en`, `vi`, `ja`.
-
-### Removed
-- `truncateCycleLatest` PDF helper (dead with LatestPatch dropped from
-  the rendered cell).
+## [0.3.0] - 2026-05-25
 
 ### Added
+- `BUILD.md` — step-by-step build / test / cross-compile guide so the
+  repository is self-sufficient for open-source contributors who do
+  not have access to the local `docs/` working notes.
 - EOL urgency model: the EOL cell now shows an absolute ISO date when
   available, and runtimes are sorted by urgency
   (Expired → Warn → Supported → Unknown) ahead of the existing
@@ -63,6 +51,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cmd/libscan` threads `cfg.Report.EOLWarnMonths` through to the text
   renderer so the breakdown line uses the "full" template (with the
   configured months figure) instead of degrading to the `noWarn` form.
+- Table layout: three column pairs collapsed into stacked-line single
+  columns to reduce horizontal sprawl while preserving all data.
+  - `SEV` + `CVES` → `SEV / CVES` (severity on line 1, vuln count on line 2)
+  - `EOL` + `Cycle / Latest` → `EOL / Cycle` (EOL status on line 1,
+    runtime cycle on line 2; the per-cycle LatestPatch is dropped — the
+    package-level `LATEST` column already carries the upgrade target)
+  - `FIX` + `RISK` → `FIX / RISK` (fix version on line 1, risk class on line 2)
+- Affects `text`, `docx`, and `pdf` renderers (12 → 9 visible columns).
+  `json` renderer unchanged. New i18n keys: `table.col.sevCves`,
+  `table.col.eolCycle`, `table.col.fixRisk` in `en`, `vi`, `ja`.
+- `README.md` rewritten in English with feature overview, full CLI
+  flag table, exit-code matrix, configuration sections, and public
+  data-source list inlined (previously referenced `docs/specs/...`
+  paths that are gitignored and therefore unavailable to external
+  contributors).
+- `.gitignore` now excludes the local `./libscan` and `./src/libscan`
+  compiled binaries so accidental `go build` artifacts in the repo
+  root cannot be committed.
+
+### Removed
+- `truncateCycleLatest` PDF helper (dead code with `LatestPatch`
+  dropped from the rendered cell).
 
 ### Notes
 - The JA translations for the five new keys (per OQ-003) are still in
@@ -134,7 +144,8 @@ Initial release.
   package has zero vulnerabilities, instead of the misleading `UNKNOWN`
   label. JSON renderer keeps `MaxSeverity` as-is for machine consumers.
 
-[Unreleased]: https://github.com/vocweb/libscan-cli/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/vocweb/libscan-cli/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/vocweb/libscan-cli/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/vocweb/libscan-cli/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/vocweb/libscan-cli/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/vocweb/libscan-cli/releases/tag/v0.1.0
