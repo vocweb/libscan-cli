@@ -17,6 +17,11 @@
 //	word/styles.xml                  -- referenced by document.xml
 package docx
 
+import (
+	"fmt"
+	"strings"
+)
+
 // contentTypesXML maps every part's URI suffix to its OOXML content
 // type. Word will refuse to open the file if a referenced part has no
 // entry here.
@@ -43,31 +48,100 @@ const documentRelsXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>`
 
-// stylesXML is the minimal styles part. It defines:
+// Font-family choices for the styles part. The Latin family is used for
+// every locale; an East-Asian companion family is injected via
+// <w:rFonts w:eastAsia="..."/> on every styled paragraph so CJK glyphs
+// have a deterministic fallback in Word / LibreOffice even when the user
+// system lacks Noto. Noto Sans CJK JP is chosen because:
+//   - it is the family Google ships for Japanese (and the same family
+//     name resolves to system equivalents on macOS/Windows/Linux);
+//   - it covers the Hiragana / Katakana / Kanji ranges used in ja.json;
+//   - it is the same family the PDF renderer (T011) will embed, so the
+//     two report formats stay visually consistent.
+const (
+	latinFontFamily = "Noto Sans"
+	cjkFontFamily   = "Noto Sans CJK JP"
+)
+
+// stylesXMLTemplate is the minimal styles part with a %s placeholder for
+// the optional eastAsia hint that buildStylesXML splices in. It defines:
 //   - "Normal"   the default paragraph style;
 //   - "Title"    a large bold heading used for the report title;
 //   - "Heading1" a medium bold heading used for ecosystem section
-//     headings.
+//     headings;
+//   - "Heading2" a smaller bold heading used for the Warnings /
+//     Glossary subsections.
 //
 // Word requires these style IDs to exist if document.xml references
 // them via <w:pStyle>.
-const stylesXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+const stylesXMLTemplate = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
     <w:name w:val="Normal"/>
-    <w:rPr><w:sz w:val="22"/></w:rPr>
+    <w:rPr>%[1]s<w:sz w:val="22"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Title">
     <w:name w:val="Title"/>
     <w:basedOn w:val="Normal"/>
-    <w:rPr><w:b/><w:sz w:val="40"/></w:rPr>
+    <w:rPr>%[1]s<w:b/><w:sz w:val="40"/></w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading1">
     <w:name w:val="heading 1"/>
     <w:basedOn w:val="Normal"/>
-    <w:rPr><w:b/><w:sz w:val="28"/></w:rPr>
+    <w:rPr>%[1]s<w:b/><w:sz w:val="28"/></w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading2">
+    <w:name w:val="heading 2"/>
+    <w:basedOn w:val="Normal"/>
+    <w:rPr>%[1]s<w:b/><w:sz w:val="24"/></w:rPr>
   </w:style>
 </w:styles>`
+
+// rFontsTag returns the <w:rFonts .../> element to splice into style
+// rPr blocks and run rPr blocks. For CJK locales it includes the
+// eastAsia attribute so Word picks the CJK family for ideographic
+// glyphs; for Latin-only locales (en, vi) it returns the same tag
+// without the eastAsia override.
+//
+// Centralising the construction here means adding more CJK languages
+// (zh, ko) later is a one-line change in isCJKLang.
+func rFontsTag(lang string) string {
+	var b strings.Builder
+	b.WriteString(`<w:rFonts w:ascii="`)
+	b.WriteString(latinFontFamily)
+	b.WriteString(`" w:hAnsi="`)
+	b.WriteString(latinFontFamily)
+	b.WriteString(`" w:cs="`)
+	b.WriteString(latinFontFamily)
+	b.WriteString(`"`)
+	if isCJKLang(lang) {
+		b.WriteString(` w:eastAsia="`)
+		b.WriteString(cjkFontFamily)
+		b.WriteString(`"`)
+	}
+	b.WriteString(`/>`)
+	return b.String()
+}
+
+// isCJKLang reports whether the resolved locale code needs East-Asian
+// font fallback in the run properties. The set is conservative —
+// extend it when a new CJK locale is added to i18n/locales.
+func isCJKLang(lang string) bool {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "ja", "zh", "zh-cn", "zh-tw", "ko":
+		return true
+	default:
+		return false
+	}
+}
+
+// buildStylesXML splices the locale-appropriate rFonts tag into every
+// style rPr block. The same rFonts string is also written into per-run
+// rPr blocks in docx.go so explicit run overrides do not lose the
+// East-Asian hint.
+func buildStylesXML(lang string) string {
+	return fmt.Sprintf(stylesXMLTemplate, rFontsTag(lang))
+}
 
 // docPartNames lists the archive paths of every part written by the
 // renderer in stable order. Useful for tests that need to assert the

@@ -1,12 +1,44 @@
 package config
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
+
+// captureStderr swaps os.Stderr for a pipe for the duration of fn and
+// returns whatever fn wrote to it. Used by lang-warning tests; lives
+// here (rather than a shared helper file) to keep this task strictly
+// scoped to config files. NOT safe for parallel use — tests that call
+// it must omit t.Parallel().
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	os.Stderr = w
+
+	var captured strings.Builder
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(&captured, r)
+	}()
+
+	fn()
+	_ = w.Close()
+	wg.Wait()
+	os.Stderr = orig
+	_ = r.Close()
+	return captured.String()
+}
 
 func writeTempINI(t *testing.T, body string) string {
 	t.Helper()
@@ -407,5 +439,170 @@ func TestLoad_EOLMapping_EmptyEcosystemOrName(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "empty ecosystem or name") {
 			t.Errorf("body %q: expected empty-component error, got %v", body, err)
 		}
+	}
+}
+
+// --- Lang tests (task-003) -------------------------------------------------
+
+func TestConfig_LangDefault(t *testing.T) {
+	t.Parallel()
+	// No INI, no CLI flag → Defaults() seed must reach validation
+	// unchanged at "en".
+	cfg, err := Load("", Flags{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Output.Lang != "en" {
+		t.Errorf("default Lang = %q, want %q", cfg.Output.Lang, DefaultLang)
+	}
+}
+
+func TestConfig_LangFromINI(t *testing.T) {
+	t.Parallel()
+	for _, lang := range []string{"en", "ja", "vi"} {
+		lang := lang
+		t.Run(lang, func(t *testing.T) {
+			t.Parallel()
+			body := "[output]\nlang = " + lang + "\n"
+			cfg, err := Load(writeTempINI(t, body), Flags{})
+			if err != nil {
+				t.Fatalf("Load(%s): %v", lang, err)
+			}
+			if cfg.Output.Lang != lang {
+				t.Errorf("Lang = %q, want %q", cfg.Output.Lang, lang)
+			}
+		})
+	}
+}
+
+func TestConfig_LangPrecedence(t *testing.T) {
+	t.Parallel()
+
+	t.Run("CLI_overrides_INI", func(t *testing.T) {
+		t.Parallel()
+		body := "[output]\nlang = vi\n"
+		ja := "ja"
+		cfg, err := Load(writeTempINI(t, body), Flags{Lang: &ja})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Output.Lang != "ja" {
+			t.Errorf("flag override failed: Lang = %q, want %q", cfg.Output.Lang, "ja")
+		}
+	})
+
+	t.Run("INI_overrides_default", func(t *testing.T) {
+		t.Parallel()
+		body := "[output]\nlang = vi\n"
+		cfg, err := Load(writeTempINI(t, body), Flags{})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Output.Lang != "vi" {
+			t.Errorf("INI override default failed: Lang = %q, want %q", cfg.Output.Lang, "vi")
+		}
+	})
+}
+
+func TestConfig_LangCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	// "Ja" in the INI must be normalised to "ja" so the enum check
+	// passes and downstream renderers don't see mixed case. Decision
+	// (documented here): case is normalised in BOTH assign() and
+	// applyFlags() — so "JA" / "Ja" / "jA" all collapse to "ja".
+	body := "[output]\nlang = Ja\n"
+	cfg, err := Load(writeTempINI(t, body), Flags{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Output.Lang != "ja" {
+		t.Errorf("case-insensitive normalisation failed: Lang = %q, want %q", cfg.Output.Lang, "ja")
+	}
+
+	// Same expectation via CLI flag.
+	mixed := "Vi"
+	cfg2, err := Load("", Flags{Lang: &mixed})
+	if err != nil {
+		t.Fatalf("Load(flag): %v", err)
+	}
+	if cfg2.Output.Lang != "vi" {
+		t.Errorf("flag case-insensitive failed: Lang = %q, want %q", cfg2.Output.Lang, "vi")
+	}
+}
+
+// --- eol_warn_months tests (task-002) -------------------------------------
+
+func TestEOLWarnMonths_DefaultWhenAbsent(t *testing.T) {
+	t.Parallel()
+	cfg, err := Load("", Flags{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Report.EOLWarnMonths != 6 {
+		t.Errorf("default EOLWarnMonths = %d, want 6", cfg.Report.EOLWarnMonths)
+	}
+	if DefaultEOLWarnMonths != 6 {
+		t.Errorf("DefaultEOLWarnMonths const = %d, want 6", DefaultEOLWarnMonths)
+	}
+}
+
+func TestEOLWarnMonths_OverrideFromINI(t *testing.T) {
+	t.Parallel()
+	body := "[report]\neol_warn_months = 12\n"
+	cfg, err := Load(writeTempINI(t, body), Flags{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Report.EOLWarnMonths != 12 {
+		t.Errorf("EOLWarnMonths = %d, want 12", cfg.Report.EOLWarnMonths)
+	}
+}
+
+func TestEOLWarnMonths_ZeroAllowed(t *testing.T) {
+	t.Parallel()
+	body := "[report]\neol_warn_months = 0\n"
+	cfg, err := Load(writeTempINI(t, body), Flags{})
+	if err != nil {
+		t.Fatalf("Load(0): unexpected error: %v", err)
+	}
+	if cfg.Report.EOLWarnMonths != 0 {
+		t.Errorf("EOLWarnMonths = %d, want 0", cfg.Report.EOLWarnMonths)
+	}
+}
+
+func TestEOLWarnMonths_NegativeRejected(t *testing.T) {
+	t.Parallel()
+	body := "[report]\neol_warn_months = -1\n"
+	_, err := Load(writeTempINI(t, body), Flags{})
+	if err == nil {
+		t.Fatal("expected error for negative eol_warn_months")
+	}
+	if !strings.Contains(err.Error(), "eol_warn_months") {
+		t.Errorf("error %q must mention eol_warn_months", err.Error())
+	}
+}
+
+func TestConfig_UnknownLang_FallbackEN_Warning(t *testing.T) {
+	// NOT parallel: mutates os.Stderr.
+	body := "[output]\nlang = xx\n"
+	path := writeTempINI(t, body)
+
+	var cfg *Config
+	stderr := captureStderr(t, func() {
+		var err error
+		cfg, err = Load(path, Flags{})
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+	})
+
+	if cfg.Output.Lang != "en" {
+		t.Errorf("fallback failed: Lang = %q, want %q", cfg.Output.Lang, "en")
+	}
+	if !strings.Contains(stderr, `unknown lang "xx"`) {
+		t.Errorf("stderr warning missing or malformed: %q", stderr)
+	}
+	if !strings.Contains(stderr, "supported: en, ja, vi") {
+		t.Errorf("stderr should list supported langs, got: %q", stderr)
 	}
 }

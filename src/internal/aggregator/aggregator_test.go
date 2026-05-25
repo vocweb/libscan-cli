@@ -17,12 +17,78 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vocweb/libscan-cli/src/internal/analyze/manifest"
+	"github.com/vocweb/libscan-cli/src/internal/analyze/verdict"
 	"github.com/vocweb/libscan-cli/src/internal/config"
 	"github.com/vocweb/libscan-cli/src/internal/parser"
 	"github.com/vocweb/libscan-cli/src/internal/scanner"
 	"github.com/vocweb/libscan-cli/src/internal/source"
 	"github.com/vocweb/libscan-cli/src/internal/types"
 )
+
+// --- Fakes (T08 actionability extensions) -------------------------------
+
+type fakeEPSS struct {
+	scores map[string]float64
+	err    error
+	calls  atomic.Int32
+}
+
+func (f *fakeEPSS) Scores(ctx context.Context, ids []string) (map[string]float64, error) {
+	f.calls.Add(1)
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := map[string]float64{}
+	for _, id := range ids {
+		if v, ok := f.scores[id]; ok {
+			out[id] = v
+		}
+	}
+	return out, nil
+}
+
+type fakeKEV struct {
+	listed     map[string]bool
+	refreshErr error
+	listedErr  error
+	refreshes  atomic.Int32
+	lookups    atomic.Int32
+}
+
+func (f *fakeKEV) Listed(ctx context.Context, cveID string) (bool, error) {
+	f.lookups.Add(1)
+	if f.listedErr != nil {
+		return false, f.listedErr
+	}
+	return f.listed[cveID], nil
+}
+
+func (f *fakeKEV) Refresh(ctx context.Context) (bool, time.Time, error) {
+	f.refreshes.Add(1)
+	if f.refreshErr != nil {
+		return false, time.Time{}, f.refreshErr
+	}
+	return true, time.Now().UTC(), nil
+}
+
+type fakeManifest struct {
+	deps map[string]manifest.DirectDeps // lockfile path → declared deps
+	err  map[string]error
+}
+
+func (f *fakeManifest) Read(lockFilePath string) (manifest.DirectDeps, error) {
+	if f.err != nil {
+		if e, ok := f.err[lockFilePath]; ok {
+			return nil, e
+		}
+	}
+	if d, ok := f.deps[lockFilePath]; ok {
+		return d, nil
+	}
+	// Orphan lockfile: no error, nil deps.
+	return nil, nil
+}
 
 // --- Fakes ---------------------------------------------------------------
 
@@ -511,4 +577,413 @@ func TestRun_NilConfig(t *testing.T) {
 	if err == nil {
 		t.Fatalf("want error on nil config")
 	}
+}
+
+// --- T08: actionability decoration --------------------------------------
+
+// buildRunFixture wires a one-lockfile NPM scenario: package "laravel"
+// with a critical vuln CVE-2024-1. Returns a configured Run().
+func runReport(t *testing.T, opts Options, lockPath string, pkgs []types.Package, vulns map[string][]types.Vulnerability) types.ScanReport {
+	t.Helper()
+	cfg := mustCfg(t, "")
+	if opts.Parsers == nil {
+		p := &fakeParser{basename: filepath.Base(lockPath), eco: types.EcosystemNPM, pkgs: pkgs}
+		opts.Parsers = []parser.Parser{p}
+	}
+	if opts.Walker == nil {
+		opts.Walker = func(*config.Config) ([]scanner.LockFile, error) {
+			return []scanner.LockFile{{Path: lockPath, Basename: filepath.Base(lockPath), Ecosystem: types.EcosystemNPM}}, nil
+		}
+	}
+	if opts.CVE == nil {
+		opts.CVE = &fakeCVE{vulns: vulns}
+	}
+	agg := New(opts)
+	r, err := agg.Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return r
+}
+
+func TestRun_EPSS_DecoratesScores(t *testing.T) {
+	t.Parallel()
+	pkgs := []types.Package{pkg("laravel", "10.0.0", types.EcosystemNPM)}
+	vulns := map[string][]types.Vulnerability{
+		"laravel@10.0.0": {{ID: "CVE-2024-1", Severity: types.SeverityCritical, CVSSScore: 9.8}},
+	}
+	epss := &fakeEPSS{scores: map[string]float64{"CVE-2024-1": 0.42}}
+	r := runReport(t, Options{
+		EPSS:       epss,
+		KEV:        &fakeKEV{listed: map[string]bool{}},
+		Thresholds: verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	}, "/repo/a/package-lock.json", pkgs, vulns)
+	got := r.Ecosystems[types.EcosystemNPM]
+	if len(got) != 1 {
+		t.Fatalf("len=%d want 1", len(got))
+	}
+	if got[0].Vulnerabilities[0].EPSSScore != 0.42 {
+		t.Errorf("EPSSScore=%v want 0.42", got[0].Vulnerabilities[0].EPSSScore)
+	}
+	if epss.calls.Load() != 1 {
+		t.Errorf("epss calls=%d want 1 (batched)", epss.calls.Load())
+	}
+}
+
+func TestRun_KEV_FlagsListed(t *testing.T) {
+	t.Parallel()
+	pkgs := []types.Package{pkg("laravel", "10.0.0", types.EcosystemNPM)}
+	vulns := map[string][]types.Vulnerability{
+		"laravel@10.0.0": {{ID: "CVE-2024-1", Severity: types.SeverityHigh, CVSSScore: 7.5}},
+	}
+	kev := &fakeKEV{listed: map[string]bool{"CVE-2024-1": true}}
+	r := runReport(t, Options{
+		KEV:        kev,
+		Thresholds: verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	}, "/repo/a/package-lock.json", pkgs, vulns)
+	got := r.Ecosystems[types.EcosystemNPM]
+	if !got[0].Vulnerabilities[0].KEVListed {
+		t.Errorf("KEVListed=false want true")
+	}
+	if kev.refreshes.Load() != 1 {
+		t.Errorf("KEV.Refresh calls=%d want 1", kev.refreshes.Load())
+	}
+}
+
+func TestRun_Manifest_SetsDepKind(t *testing.T) {
+	t.Parallel()
+	lock := "/repo/a/package-lock.json"
+	pkgs := []types.Package{
+		{Name: "direct-pkg", Version: "1.0.0", Ecosystem: types.EcosystemNPM, LockFile: lock},
+		{Name: "trans-pkg", Version: "1.0.0", Ecosystem: types.EcosystemNPM, LockFile: lock},
+	}
+	mr := &fakeManifest{deps: map[string]manifest.DirectDeps{
+		lock: {"direct-pkg": true},
+	}}
+	r := runReport(t, Options{
+		ManifestRead: mr,
+		KEV:          &fakeKEV{listed: map[string]bool{}},
+		Thresholds:   verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	}, lock, pkgs, nil)
+	depKinds := map[string]string{}
+	for _, er := range r.Ecosystems[types.EcosystemNPM] {
+		depKinds[er.Package.Name] = er.DepKind
+	}
+	if depKinds["direct-pkg"] != "direct" {
+		t.Errorf("direct-pkg.DepKind=%q want direct", depKinds["direct-pkg"])
+	}
+	if depKinds["trans-pkg"] != "transitive" {
+		t.Errorf("trans-pkg.DepKind=%q want transitive", depKinds["trans-pkg"])
+	}
+}
+
+func TestRun_BestEffort_EPSSErrorDoesNotAbort(t *testing.T) {
+	t.Parallel()
+	pkgs := []types.Package{pkg("laravel", "10.0.0", types.EcosystemNPM)}
+	vulns := map[string][]types.Vulnerability{
+		"laravel@10.0.0": {{ID: "CVE-2024-1", Severity: types.SeverityCritical, CVSSScore: 9.8}},
+	}
+	r := runReport(t, Options{
+		EPSS:       &fakeEPSS{err: errors.New("epss down")},
+		BestEffort: true,
+		Thresholds: verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	}, "/repo/a/package-lock.json", pkgs, vulns)
+	if !r.Verdict.EnrichSkipped {
+		t.Errorf("EnrichSkipped=false want true on EPSS failure")
+	}
+	if r.Verdict.Decision != verdict.DecisionBlock {
+		t.Errorf("Decision=%s want BLOCK (verdict still computed from CVSS)", r.Verdict.Decision)
+	}
+	foundWarn := false
+	for _, w := range r.Warnings {
+		if w != "" && (containsSubstr(w, "EPSS") || containsSubstr(w, "epss")) {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Errorf("expected EPSS warning in r.Warnings, got %v", r.Warnings)
+	}
+}
+
+func TestRun_StrictMode_EPSSErrorFailsRun(t *testing.T) {
+	t.Parallel()
+	cfg := mustCfg(t, "")
+	pkgs := []types.Package{pkg("laravel", "10.0.0", types.EcosystemNPM)}
+	vulns := map[string][]types.Vulnerability{
+		"laravel@10.0.0": {{ID: "CVE-2024-1", Severity: types.SeverityCritical, CVSSScore: 9.8}},
+	}
+	p := &fakeParser{basename: "package-lock.json", eco: types.EcosystemNPM, pkgs: pkgs}
+	agg := New(Options{
+		Parsers: []parser.Parser{p},
+		Walker: func(*config.Config) ([]scanner.LockFile, error) {
+			return []scanner.LockFile{{Path: "/repo/a/package-lock.json", Basename: "package-lock.json", Ecosystem: types.EcosystemNPM}}, nil
+		},
+		CVE:        &fakeCVE{vulns: vulns},
+		EPSS:       &fakeEPSS{err: errors.New("epss down")},
+		BestEffort: false,
+		Thresholds: verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	})
+	_, err := agg.Run(context.Background(), cfg)
+	if err == nil {
+		t.Fatalf("want error in strict mode")
+	}
+}
+
+func TestRun_OrphanLockfile_NilDeps_NoDepKind_WarningOptional(t *testing.T) {
+	t.Parallel()
+	lock := "/repo/a/package-lock.json"
+	pkgs := []types.Package{{Name: "x", Version: "1.0.0", Ecosystem: types.EcosystemNPM, LockFile: lock}}
+	// Manifest returns nil, nil — orphan.
+	mr := &fakeManifest{}
+	r := runReport(t, Options{
+		ManifestRead: mr,
+		Thresholds:   verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	}, lock, pkgs, nil)
+	for _, er := range r.Ecosystems[types.EcosystemNPM] {
+		if er.DepKind != "" {
+			t.Errorf("orphan DepKind=%q want empty", er.DepKind)
+		}
+	}
+}
+
+func TestRun_ManifestError_BestEffort_AppendsWarning(t *testing.T) {
+	t.Parallel()
+	lock := "/repo/a/package-lock.json"
+	pkgs := []types.Package{{Name: "x", Version: "1.0.0", Ecosystem: types.EcosystemNPM, LockFile: lock}}
+	mr := &fakeManifest{err: map[string]error{lock: errors.New("malformed json")}}
+	r := runReport(t, Options{
+		ManifestRead: mr,
+		BestEffort:   true,
+		Thresholds:   verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	}, lock, pkgs, nil)
+	if len(r.Warnings) == 0 {
+		t.Fatalf("want warning for manifest error")
+	}
+	found := false
+	for _, w := range r.Warnings {
+		if containsSubstr(w, "manifest") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("want manifest warning, got %v", r.Warnings)
+	}
+}
+
+func TestRun_RiskSort_HighestScoreFirst(t *testing.T) {
+	t.Parallel()
+	lock := "/repo/a/package-lock.json"
+	pkgs := []types.Package{
+		{Name: "low-pkg", Version: "1.0.0", Ecosystem: types.EcosystemNPM, LockFile: lock},
+		{Name: "high-pkg", Version: "1.0.0", Ecosystem: types.EcosystemNPM, LockFile: lock},
+		{Name: "mid-pkg", Version: "1.0.0", Ecosystem: types.EcosystemNPM, LockFile: lock},
+	}
+	vulns := map[string][]types.Vulnerability{
+		"low-pkg@1.0.0":  {{ID: "CVE-L", Severity: types.SeverityMedium, CVSSScore: 4.0}},
+		"high-pkg@1.0.0": {{ID: "CVE-H", Severity: types.SeverityCritical, CVSSScore: 9.8}},
+		"mid-pkg@1.0.0":  {{ID: "CVE-M", Severity: types.SeverityHigh, CVSSScore: 7.0}},
+	}
+	r := runReport(t, Options{
+		Thresholds: verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	}, lock, pkgs, vulns)
+
+	got := r.Ecosystems[types.EcosystemNPM]
+	if len(got) != 3 {
+		t.Fatalf("len=%d want 3", len(got))
+	}
+	wantOrder := []string{"high-pkg", "mid-pkg", "low-pkg"}
+	for i, w := range wantOrder {
+		if got[i].Package.Name != w {
+			t.Errorf("pos %d: name=%s want %s (RiskScores=%v %v %v)",
+				i, got[i].Package.Name, w, got[0].RiskScore, got[1].RiskScore, got[2].RiskScore)
+		}
+	}
+}
+
+func TestRun_Verdict_CriticalDecidesBlock(t *testing.T) {
+	t.Parallel()
+	pkgs := []types.Package{pkg("laravel", "10.0.0", types.EcosystemNPM)}
+	vulns := map[string][]types.Vulnerability{
+		"laravel@10.0.0": {{ID: "CVE-2024-1", Severity: types.SeverityCritical, CVSSScore: 9.8}},
+	}
+	r := runReport(t, Options{
+		KEV:        &fakeKEV{listed: map[string]bool{}},
+		Thresholds: verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	}, "/repo/a/package-lock.json", pkgs, vulns)
+	if r.Verdict.Decision != verdict.DecisionBlock {
+		t.Errorf("Decision=%s want BLOCK", r.Verdict.Decision)
+	}
+	if r.Verdict.BlockCount != 1 {
+		t.Errorf("BlockCount=%d want 1", r.Verdict.BlockCount)
+	}
+	if r.Verdict.BlockCVSS != 9.0 {
+		t.Errorf("BlockCVSS=%v want 9.0", r.Verdict.BlockCVSS)
+	}
+}
+
+func TestRun_NilEnrichers_NoPanic_EnrichSkipped(t *testing.T) {
+	t.Parallel()
+	pkgs := []types.Package{pkg("a", "1.0.0", types.EcosystemNPM)}
+	vulns := map[string][]types.Vulnerability{
+		"a@1.0.0": {{ID: "CVE-X", Severity: types.SeverityHigh, CVSSScore: 7.5}},
+	}
+	r := runReport(t, Options{
+		// EPSS=nil, KEV=nil, ManifestRead=nil
+		Thresholds: verdict.Thresholds{BlockCVSS: 9.0, WarnCVSS: 7.0},
+	}, "/repo/a/package-lock.json", pkgs, vulns)
+	if !r.Verdict.EnrichSkipped {
+		t.Errorf("EnrichSkipped=false want true (enrichers disabled)")
+	}
+	got := r.Ecosystems[types.EcosystemNPM]
+	if got[0].DepKind != "" {
+		t.Errorf("DepKind=%q want empty", got[0].DepKind)
+	}
+	if got[0].Vulnerabilities[0].EPSSScore != 0 {
+		t.Errorf("EPSSScore=%v want 0", got[0].Vulnerabilities[0].EPSSScore)
+	}
+	if got[0].Vulnerabilities[0].KEVListed {
+		t.Errorf("KEVListed=true want false")
+	}
+}
+
+// --- T004: EOL summary 4-bucket breakdown + per-runtime UrgencyRank -----
+
+// assembleHarness drives assemble() directly with a deterministic clock
+// so the four EOL buckets are exercised without dragging in the full
+// Run pipeline. Mirrors the production callsite: empty ecosystems map +
+// initialised BySeverity, then assemble fills the rest.
+func assembleHarness(results []types.EnrichedResult, now time.Time, warnMonths int) types.ScanReport {
+	r := types.ScanReport{
+		Ecosystems: map[types.Ecosystem][]types.EnrichedResult{},
+		Summary:    types.Summary{BySeverity: map[types.Severity]int{}},
+	}
+	assemble(&r, results, now, warnMonths)
+	return r
+}
+
+// eolResult builds an EnrichedResult whose EOL pointer carries the
+// supplied product / eol flag / iso date. product="" yields a nil EOL
+// so the Unknown bucket can be exercised end-to-end.
+func eolResult(name, product, isoDate string, eolFlag bool) types.EnrichedResult {
+	er := types.EnrichedResult{
+		Package: types.Package{Name: name, Version: "1.0.0", Ecosystem: types.EcosystemNPM},
+	}
+	if product != "" {
+		er.EOL = &types.EOLStatus{Product: product, Cycle: "x", EOL: eolFlag, EOLDate: isoDate}
+	}
+	return er
+}
+
+func TestSummary_EOLBuckets_AllFour(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 5, 25, 0, 0, 0, 0, time.UTC)
+	results := []types.EnrichedResult{
+		// Expired: date in the past.
+		eolResult("php74", "php", "2022-11-28", true),
+		// Warn: 3 months out, within 6-month warn window.
+		eolResult("php81", "php", "2026-08-25", false),
+		// Supported: far future.
+		eolResult("php83", "php", "2028-11-23", false),
+		// Unknown: no product mapping.
+		eolResult("react", "", "", false),
+	}
+	r := assembleHarness(results, now, 6)
+
+	if got := r.Summary.EOLExpired; got != 1 {
+		t.Errorf("EOLExpired=%d want 1", got)
+	}
+	if got := r.Summary.EOLWarnSoon; got != 1 {
+		t.Errorf("EOLWarnSoon=%d want 1", got)
+	}
+	if got := r.Summary.EOLSupported; got != 1 {
+		t.Errorf("EOLSupported=%d want 1", got)
+	}
+	if got := r.Summary.EOLUnknown; got != 1 {
+		t.Errorf("EOLUnknown=%d want 1", got)
+	}
+	// Sum invariant: 4 buckets must equal len(results).
+	sum := r.Summary.EOLExpired + r.Summary.EOLWarnSoon + r.Summary.EOLSupported + r.Summary.EOLUnknown
+	if sum != len(results) {
+		t.Errorf("bucket sum=%d want %d", sum, len(results))
+	}
+}
+
+func TestSummary_EOLBuckets_WarnDisabled(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 5, 25, 0, 0, 0, 0, time.UTC)
+	results := []types.EnrichedResult{
+		// Would be Warn at warnMonths=6 but with 0 → Supported.
+		eolResult("php81", "php", "2026-08-25", false),
+		eolResult("php83", "php", "2028-11-23", false),
+	}
+	r := assembleHarness(results, now, 0)
+
+	if r.Summary.EOLWarnSoon != 0 {
+		t.Errorf("EOLWarnSoon=%d want 0 (warn disabled)", r.Summary.EOLWarnSoon)
+	}
+	if r.Summary.EOLSupported != 2 {
+		t.Errorf("EOLSupported=%d want 2", r.Summary.EOLSupported)
+	}
+}
+
+func TestSummary_EOLRuntimesBackcompat(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 5, 25, 0, 0, 0, 0, time.UTC)
+	// Two PHP entries with EOL=true (same product → 1 unique), one
+	// node entry with EOL=true (distinct product → +1), one without
+	// EOL flag (excluded).
+	results := []types.EnrichedResult{
+		eolResult("php74", "php", "2022-11-28", true),
+		eolResult("php80", "php", "2023-11-26", true),
+		eolResult("node14", "nodejs", "2023-04-30", true),
+		eolResult("php83", "php", "2028-11-23", false),
+	}
+	r := assembleHarness(results, now, 6)
+	if r.Summary.EOLRuntimes != 2 {
+		t.Errorf("EOLRuntimes=%d want 2 (unique products with EOL=true)", r.Summary.EOLRuntimes)
+	}
+}
+
+func TestRuntimeUrgencyRankSet(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 5, 25, 0, 0, 0, 0, time.UTC)
+	results := []types.EnrichedResult{
+		eolResult("expired", "php", "2022-11-28", true),
+		eolResult("warn", "php", "2026-08-25", false),
+		eolResult("supported", "php", "2028-11-23", false),
+		eolResult("unknown", "", "", false),
+	}
+	r := assembleHarness(results, now, 6)
+
+	got := map[string]int{}
+	for _, slice := range r.Ecosystems {
+		for _, er := range slice {
+			got[er.Package.Name] = er.UrgencyRank
+		}
+	}
+	want := map[string]int{
+		"expired":   int(types.UrgencyExpired),
+		"warn":      int(types.UrgencyWarn),
+		"supported": int(types.UrgencySupported),
+		"unknown":   int(types.UrgencyUnknown),
+	}
+	for name, w := range want {
+		if got[name] != w {
+			t.Errorf("UrgencyRank[%s]=%d want %d", name, got[name], w)
+		}
+	}
+}
+
+// containsSubstr is a tiny helper to avoid pulling in strings just for tests.
+func containsSubstr(s, sub string) bool {
+	if sub == "" {
+		return true
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
 }

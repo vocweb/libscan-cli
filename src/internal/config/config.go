@@ -68,6 +68,10 @@ type OutputConfig struct {
 	Format string
 	Output string
 	Color  string
+	// Lang selects the report locale ("en" | "ja" | "vi"). Empty or
+	// unknown values fall back to DefaultLang with a stderr warning
+	// (PRD §i18n AC-007). Normalised to lowercase on assign.
+	Lang string
 }
 
 // NetworkConfig — [network] section.
@@ -85,12 +89,39 @@ type SourcesConfig struct {
 	PackagistEndpoint string
 	NPMEndpoint       string
 	EndoflifeEndpoint string
+	// EPSSEndpoint — FIRST.org EPSS API base URL. Used by the
+	// enrichment layer to fetch per-CVE exploit probability scores.
+	EPSSEndpoint string
+	// KEVEndpoint — CISA Known Exploited Vulnerabilities feed URL
+	// (JSON). Cached to disk with a 24h TTL; stale-on-error fallback.
+	KEVEndpoint string
 }
 
 // ReportConfig — [report] section.
 type ReportConfig struct {
 	IncludeLowSeverity bool
 	IncludeNoCVE       bool
+	// BlockCVSS is the CVSS v3 base score at or above which a finding
+	// is classified BLOCK in the actionability verdict (PRD §x).
+	// Must be in [0,10] and >= WarnCVSS.
+	BlockCVSS float64
+	// WarnCVSS is the CVSS v3 base score at or above which a finding
+	// is classified REVIEW. Must be <= BlockCVSS.
+	WarnCVSS float64
+	// OfflineSkipEnrich, when true, instructs the pipeline to skip
+	// best-effort EPSS / KEV enrichment (useful for air-gapped CI).
+	OfflineSkipEnrich bool
+	// FailOn, when set to "REVIEW" or "BLOCK", causes the binary to
+	// exit non-zero when the overall verdict reaches that severity.
+	// Empty string preserves the historical "scan completed → exit 0"
+	// behaviour.
+	FailOn string
+	// EOLWarnMonths is the lookahead window (in months) used by the
+	// aggregator to classify a runtime whose EOLDate falls within the
+	// next N months as "warn" (vs. "supported"). 0 disables the warn
+	// bucket entirely so every future EOLDate is treated as supported.
+	// Must be >= 0.
+	EOLWarnMonths int
 }
 
 // Flags carries the CLI flag overrides. Pointer fields distinguish
@@ -105,9 +136,18 @@ type Flags struct {
 	Format         *string
 	Output         *string
 	Color          *string
+	Lang           *string
 	TimeoutSeconds *int
 	WorkerPoolSize *int
 	NoLowSeverity  *bool // --no-low maps to IncludeLowSeverity=false when true
+
+	// Actionability overrides (T02). Pointer-nil means "not set on
+	// CLI"; the .ini value (or built-in default) wins in that case.
+	BlockCVSS         *float64
+	WarnCVSS          *float64
+	OfflineSkipEnrich *bool
+	FailOn            *string
+	EPSSEndpoint      *string
 }
 
 // Load builds a Config by layering defaults, the .ini file (if any),
@@ -262,6 +302,13 @@ func assign(cfg *Config, section, key, val, src string, line int) error {
 		}
 		return n, nil
 	}
+	parseFloat := func() (float64, error) {
+		f, err := strconv.ParseFloat(val, 64)
+		if err != nil {
+			return 0, fmt.Errorf("config: %s:%d: %s.%s expects float, got %q", src, line, section, key, val)
+		}
+		return f, nil
+	}
 
 	switch section {
 	case "scan":
@@ -285,6 +332,8 @@ func assign(cfg *Config, section, key, val, src string, line int) error {
 			cfg.Output.Output = val
 		case "color":
 			cfg.Output.Color = strings.ToLower(val)
+		case "lang":
+			cfg.Output.Lang = strings.ToLower(strings.TrimSpace(val))
 		}
 	case "network":
 		switch key {
@@ -323,6 +372,10 @@ func assign(cfg *Config, section, key, val, src string, line int) error {
 			cfg.Sources.NPMEndpoint = val
 		case "endoflife_endpoint":
 			cfg.Sources.EndoflifeEndpoint = val
+		case "epss_endpoint":
+			cfg.Sources.EPSSEndpoint = val
+		case "kev_endpoint":
+			cfg.Sources.KEVEndpoint = val
 		}
 	case "report":
 		switch key {
@@ -338,6 +391,32 @@ func assign(cfg *Config, section, key, val, src string, line int) error {
 				return err
 			}
 			cfg.Report.IncludeNoCVE = b
+		case "block_cvss":
+			f, err := parseFloat()
+			if err != nil {
+				return err
+			}
+			cfg.Report.BlockCVSS = f
+		case "warn_cvss":
+			f, err := parseFloat()
+			if err != nil {
+				return err
+			}
+			cfg.Report.WarnCVSS = f
+		case "offline_skip_enrich":
+			b, err := parseBool()
+			if err != nil {
+				return err
+			}
+			cfg.Report.OfflineSkipEnrich = b
+		case "fail_on":
+			cfg.Report.FailOn = strings.ToUpper(strings.TrimSpace(val))
+		case "eol_warn_months":
+			n, err := parseInt()
+			if err != nil {
+				return err
+			}
+			cfg.Report.EOLWarnMonths = n
 		}
 	case "eol_mapping":
 		// Key is `<ecosystem>:<package-name>`, val is the
@@ -398,6 +477,9 @@ func applyFlags(cfg *Config, f Flags) {
 	if f.Color != nil {
 		cfg.Output.Color = strings.ToLower(*f.Color)
 	}
+	if f.Lang != nil {
+		cfg.Output.Lang = strings.ToLower(strings.TrimSpace(*f.Lang))
+	}
 	if f.TimeoutSeconds != nil {
 		cfg.Network.TimeoutSeconds = *f.TimeoutSeconds
 	}
@@ -406,6 +488,26 @@ func applyFlags(cfg *Config, f Flags) {
 	}
 	if f.NoLowSeverity != nil && *f.NoLowSeverity {
 		cfg.Report.IncludeLowSeverity = false
+	}
+	if f.BlockCVSS != nil {
+		cfg.Report.BlockCVSS = *f.BlockCVSS
+	}
+	if f.WarnCVSS != nil {
+		cfg.Report.WarnCVSS = *f.WarnCVSS
+	}
+	if f.OfflineSkipEnrich != nil {
+		cfg.Report.OfflineSkipEnrich = *f.OfflineSkipEnrich
+	}
+	if f.FailOn != nil {
+		cfg.Report.FailOn = strings.ToUpper(strings.TrimSpace(*f.FailOn))
+	}
+	if f.EPSSEndpoint != nil {
+		// Only override when user actually provided a non-empty value
+		// (the CLI uses an empty default sentinel for "not set"; but
+		// we still honour Flags.EPSSEndpoint=&"" for library users
+		// who explicitly want to set empty, which will then fail
+		// validation — preserving "loud failure" semantics).
+		cfg.Sources.EPSSEndpoint = *f.EPSSEndpoint
 	}
 }
 
@@ -418,6 +520,14 @@ func validate(cfg *Config) error {
 	}
 	if _, ok := validColors[cfg.Output.Color]; !ok {
 		return fmt.Errorf("config: invalid output.color %q (want one of auto|always|never)", cfg.Output.Color)
+	}
+	// Lang: unknown / empty falls back to DefaultLang with a stderr
+	// warning (PRD §i18n AC-007 — never hard-fail on locale; English
+	// is always available). Empty string is also fed through this
+	// branch so an explicit `lang =` in the INI ends up at "en".
+	if _, ok := validLanguages[cfg.Output.Lang]; !ok {
+		fmt.Fprintf(os.Stderr, "warning: unknown lang %q, falling back to %q (supported: en, ja, vi)\n", cfg.Output.Lang, DefaultLang)
+		cfg.Output.Lang = DefaultLang
 	}
 	if cfg.Network.TimeoutSeconds <= 0 {
 		return fmt.Errorf("config: network.timeout_seconds must be > 0 (got %d)", cfg.Network.TimeoutSeconds)
@@ -439,11 +549,31 @@ func validate(cfg *Config) error {
 		{"sources.packagist_endpoint", cfg.Sources.PackagistEndpoint},
 		{"sources.npm_endpoint", cfg.Sources.NPMEndpoint},
 		{"sources.endoflife_endpoint", cfg.Sources.EndoflifeEndpoint},
+		{"sources.epss_endpoint", cfg.Sources.EPSSEndpoint},
+		{"sources.kev_endpoint", cfg.Sources.KEVEndpoint},
 	}
 	for _, e := range endpoints {
 		if err := validateHTTPSURL(e.name, e.val); err != nil {
 			return err
 		}
+	}
+
+	if cfg.Report.BlockCVSS < 0 || cfg.Report.BlockCVSS > 10 {
+		return fmt.Errorf("config: report.block_cvss must be in [0,10] (got %v)", cfg.Report.BlockCVSS)
+	}
+	if cfg.Report.WarnCVSS < 0 || cfg.Report.WarnCVSS > 10 {
+		return fmt.Errorf("config: report.warn_cvss must be in [0,10] (got %v)", cfg.Report.WarnCVSS)
+	}
+	if cfg.Report.WarnCVSS > cfg.Report.BlockCVSS {
+		return fmt.Errorf("config: report.warn_cvss (%v) must be <= report.block_cvss (%v)", cfg.Report.WarnCVSS, cfg.Report.BlockCVSS)
+	}
+	switch cfg.Report.FailOn {
+	case "", "REVIEW", "BLOCK":
+	default:
+		return fmt.Errorf("config: report.fail_on must be one of \"\"|REVIEW|BLOCK (got %q)", cfg.Report.FailOn)
+	}
+	if cfg.Report.EOLWarnMonths < 0 {
+		return fmt.Errorf("config: report.eol_warn_months must be >= 0 (got %d)", cfg.Report.EOLWarnMonths)
 	}
 	return nil
 }

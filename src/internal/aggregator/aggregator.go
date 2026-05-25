@@ -3,13 +3,15 @@
 // produce a flat []types.Package) and the report stage (which consumes
 // a fully-resolved types.ScanReport).
 //
-// The aggregator owns three concerns:
+// The aggregator owns four concerns:
 //
 //  1. Discovery & parsing — given a *config.Config, it drives the
 //     scanner to enumerate lock files and dispatches each one to the
 //     parser whose Match() claims it. Parse errors are non-fatal: a
 //     malformed lock file in a multi-repo monorepo must not abort the
-//     whole scan (PRD AC-016).
+//     whole scan (PRD AC-016). During the same wave, an optional
+//     manifest.Reader is consulted per-lockfile to capture direct-
+//     dependency declarations.
 //
 //  2. Enrichment — given the parsed []types.Package, it fans out to
 //     the CVE / Version / EOL sources concurrently:
@@ -24,8 +26,20 @@
 //     complete. The first non-nil error from any branch cancels the
 //     remaining work and is returned (fail-fast per PRD AC-010).
 //
-//  3. Assembly — builds the final types.ScanReport: groups results by
-//     ecosystem, populates Summary counts, and stamps GeneratedAt.
+//     In parallel with the CVE/Version/EOL wave, the aggregator also
+//     refreshes the KEV catalog (best-effort) so that decoration is
+//     ready by the time CVE results arrive.
+//
+//  3. Decoration — once CVE results are in, the aggregator performs a
+//     second wave: one batched EPSS.Scores() call across every CVE ID,
+//     per-vulnerability EPSS/KEV flag stamping, and per-result
+//     RiskScore / DepKind / UpgradeRiskClass computation. Failures in
+//     this wave are downgraded to warnings when BestEffort=true.
+//
+//  4. Assembly — sorts results by risk, computes a single Verdict, and
+//     builds the final types.ScanReport: groups results by ecosystem,
+//     populates Summary counts, stamps GeneratedAt, and copies
+//     accumulated Warnings.
 //
 // The aggregator is the only stage that holds references to every
 // source / parser concretion at runtime; everything is consumed via
@@ -43,6 +57,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/vocweb/libscan-cli/src/internal/analyze/manifest"
+	"github.com/vocweb/libscan-cli/src/internal/analyze/risk"
+	"github.com/vocweb/libscan-cli/src/internal/analyze/semver"
+	"github.com/vocweb/libscan-cli/src/internal/analyze/verdict"
 	"github.com/vocweb/libscan-cli/src/internal/config"
 	"github.com/vocweb/libscan-cli/src/internal/parser"
 	"github.com/vocweb/libscan-cli/src/internal/remediation"
@@ -93,6 +111,32 @@ type Options struct {
 	// entirely (useful for unit tests that don't exercise EOL).
 	EOLLookup EOLLookup
 
+	// EPSS is the exploit-prediction score source. When nil, every
+	// vulnerability's EPSSScore is left at zero (and RiskScore uses
+	// the risk.MinEPSS floor).
+	EPSS source.EPSSSource
+
+	// KEV is the CISA Known Exploited Vulnerabilities catalog. When
+	// nil, every vulnerability's KEVListed flag is left false.
+	KEV source.KEVSource
+
+	// ManifestRead reads a sibling manifest (package.json /
+	// composer.json) per lockfile to classify direct vs transitive
+	// dependencies. When nil, every result's DepKind is left empty.
+	ManifestRead manifest.Reader
+
+	// Thresholds drive the verdict computation (BlockCVSS, WarnCVSS,
+	// FailOn). The zero value yields a "always SAFE" verdict, which
+	// is the correct fallback for callers that do not opt into the
+	// actionability feature.
+	Thresholds verdict.Thresholds
+
+	// BestEffort, when true, downgrades EPSS / KEV / manifest failures
+	// to warnings (recorded in ScanReport.Warnings) instead of
+	// aborting the run. CVE / Version / EOL failures remain fatal
+	// regardless to preserve PRD AC-010.
+	BestEffort bool
+
 	// Walker enumerates lock files; defaults to scanner.Walk.
 	Walker Walker
 
@@ -105,6 +149,13 @@ type Options struct {
 	// non-fatal issue (parse failure, EOL lookup miss). Defaults to a
 	// stderr writer. Tests inject a capturing function.
 	Warnf func(format string, args ...any)
+
+	// Now, when non-nil, returns the UTC clock the aggregator stamps on
+	// ScanReport.GeneratedAt and feeds into EOLStatus.Urgency at
+	// assemble time. Defaults to time.Now().UTC(). E2E tests inject a
+	// fixed clock so EOL urgency buckets stay deterministic across
+	// machines and over real-time months.
+	Now func() time.Time
 }
 
 // Aggregator orchestrates the discovery -> enrichment -> assembly
@@ -112,14 +163,20 @@ type Options struct {
 // goroutines provided the injected sources are themselves
 // concurrency-safe (all production implementations are).
 type Aggregator struct {
-	parsers   []parser.Parser
-	cve       source.CVESource
-	versions  []source.VersionSource
-	eol       source.EOLSource
-	eolLookup EOLLookup
-	walker    Walker
-	workers   int
-	warnf     func(format string, args ...any)
+	parsers      []parser.Parser
+	cve          source.CVESource
+	versions     []source.VersionSource
+	eol          source.EOLSource
+	eolLookup    EOLLookup
+	epss         source.EPSSSource
+	kev          source.KEVSource
+	manifestRead manifest.Reader
+	thresholds   verdict.Thresholds
+	bestEffort   bool
+	walker       Walker
+	workers      int
+	warnf        func(format string, args ...any)
+	now          func() time.Time
 }
 
 // defaultWorkers is the fallback worker-pool size when Options.Workers
@@ -143,28 +200,72 @@ func New(opts Options) *Aggregator {
 			fmt.Fprintf(os.Stderr, "aggregator: "+format+"\n", args...)
 		}
 	}
+	now := opts.Now
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
 	return &Aggregator{
-		parsers:   opts.Parsers,
-		cve:       opts.CVE,
-		versions:  opts.Versions,
-		eol:       opts.EOL,
-		eolLookup: opts.EOLLookup,
-		walker:    walker,
-		workers:   workers,
-		warnf:     warnf,
+		parsers:      opts.Parsers,
+		cve:          opts.CVE,
+		versions:     opts.Versions,
+		eol:          opts.EOL,
+		eolLookup:    opts.EOLLookup,
+		epss:         opts.EPSS,
+		kev:          opts.KEV,
+		manifestRead: opts.ManifestRead,
+		thresholds:   opts.Thresholds,
+		bestEffort:   opts.BestEffort,
+		walker:       walker,
+		workers:      workers,
+		warnf:        warnf,
+		now:          now,
 	}
 }
 
+// runState is the per-Run mutable scratchpad. Kept on the stack of
+// Run so concurrent Run calls do not share enrichSkipped / warnings.
+type runState struct {
+	mu            sync.Mutex
+	warnings      []string
+	enrichSkipped bool
+	directDeps    map[string]manifest.DirectDeps // lockfile path → declared deps (nil if missing/error)
+	fatalErr      error                          // first manifest error captured when BestEffort=false
+}
+
+func (s *runState) setFatal(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.fatalErr == nil {
+		s.fatalErr = err
+	}
+	s.mu.Unlock()
+}
+
+func (s *runState) appendWarning(msg string) {
+	s.mu.Lock()
+	s.warnings = append(s.warnings, msg)
+	s.mu.Unlock()
+}
+
+func (s *runState) markEnrichSkipped() {
+	s.mu.Lock()
+	s.enrichSkipped = true
+	s.mu.Unlock()
+}
+
 // Run executes the full pipeline: walk the configured tree, parse the
-// discovered lock files, enrich the resulting packages, and assemble
-// the final ScanReport.
+// discovered lock files, enrich the resulting packages, decorate with
+// EPSS/KEV/dep-kind, sort by risk, compute a verdict, and assemble the
+// final ScanReport.
 //
 // A zero-lockfile result is not an error — Run returns a ScanReport
 // with empty Ecosystems and a zeroed Summary so the renderer layer can
 // render a "no packages found" report without special-casing.
 func (a *Aggregator) Run(ctx context.Context, cfg *config.Config) (types.ScanReport, error) {
 	report := types.ScanReport{
-		GeneratedAt: time.Now().UTC(),
+		GeneratedAt: a.now().UTC(),
 		Ecosystems:  map[types.Ecosystem][]types.EnrichedResult{},
 		Summary: types.Summary{
 			BySeverity: map[types.Severity]int{},
@@ -184,44 +285,219 @@ func (a *Aggregator) Run(ctx context.Context, cfg *config.Config) (types.ScanRep
 		return report, fmt.Errorf("aggregator: walk: %w", err)
 	}
 
-	pkgs := a.parseAll(ctx, lockFiles)
+	state := &runState{directDeps: map[string]manifest.DirectDeps{}}
+
+	// Kick off KEV.Refresh in parallel with parse/manifest read so that
+	// by the time CVE results land in Enrich, the KEV cache is hot.
+	kevDone := make(chan struct{})
+	go func() {
+		defer close(kevDone)
+		a.refreshKEV(ctx, state)
+	}()
+
+	// Parse all lockfiles + read sibling manifests in parallel.
+	pkgs := a.parseAndManifest(ctx, lockFiles, state)
 	if err := ctx.Err(); err != nil {
+		<-kevDone
 		return report, err
 	}
 
 	pkgs = dedupPackages(pkgs)
+
+	// Wait for KEV refresh before decoration. Refresh itself bounded by
+	// ctx so we don't hang on a cancelled run.
+	<-kevDone
+
+	// If the parse/manifest stage stashed a fatal manifest error (only
+	// possible when BestEffort=false), propagate it now.
+	if state.fatalErr != nil {
+		return report, state.fatalErr
+	}
 
 	results, err := a.Enrich(ctx, pkgs)
 	if err != nil {
 		return report, err
 	}
 
-	assemble(&report, results)
+	// Decoration wave: EPSS batch + per-vuln/per-result stamping.
+	if err := a.decorate(ctx, results, state); err != nil {
+		return report, err
+	}
+
+	// Sort by RiskScore BEFORE grouping; ecosystem buckets inherit the
+	// global order so renderers see deterministic top-of-list rows.
+	risk.Sort(results)
+
+	// Compute verdict against the (now-decorated) results.
+	v := verdict.Compute(results, a.thresholds, state.enrichSkipped)
+	report.Verdict = types.Verdict{
+		Decision:      v.Decision,
+		Reason:        v.Reason,
+		BlockCount:    v.BlockCount,
+		ReviewCount:   v.ReviewCount,
+		SafeCount:     v.SafeCount,
+		BlockCVSS:     a.thresholds.BlockCVSS,
+		WarnCVSS:      a.thresholds.WarnCVSS,
+		EnrichSkipped: v.EnrichSkipped,
+	}
+
+	assemble(&report, results, report.GeneratedAt, cfg.Report.EOLWarnMonths)
+
+	// Copy accumulated warnings last so they survive assembly.
+	state.mu.Lock()
+	if len(state.warnings) > 0 {
+		report.Warnings = append([]string(nil), state.warnings...)
+	}
+	state.mu.Unlock()
+
 	return report, nil
 }
 
-// parseAll dispatches each lock file to the first matching parser.
+// refreshKEV primes the KEV catalog cache. Failures are warning-level
+// when BestEffort=true, fatal-as-warning-only otherwise (KEV failures
+// never abort the run regardless of BestEffort because Listed()
+// returns (false, nil) for unknowns — the worst case is missing flags,
+// which is acceptable).
+func (a *Aggregator) refreshKEV(ctx context.Context, state *runState) {
+	if a.kev == nil {
+		return
+	}
+	if _, _, err := a.kev.Refresh(ctx); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+		if !a.bestEffort {
+			state.setFatal(fmt.Errorf("aggregator: kev refresh: %w", err))
+			return
+		}
+		state.markEnrichSkipped()
+		msg := fmt.Sprintf("KEV refresh failed (best-effort): %v", err)
+		a.warnf("%s", msg)
+		state.appendWarning(msg)
+	}
+}
+
+// parseAndManifest dispatches each lock file to the first matching
+// parser AND (if ManifestRead is configured) reads its sibling
+// manifest. Both happen in a single goroutine pool so a monorepo with
+// many lockfiles parallelises across cores.
+//
 // Per AC-016, parser errors are warned and skipped — a single broken
-// lock file must not abort the run.
-func (a *Aggregator) parseAll(ctx context.Context, lockFiles []scanner.LockFile) []types.Package {
+// lock file must not abort the run. Manifest read errors are likewise
+// warning-level; the affected group simply gets DepKind="".
+func (a *Aggregator) parseAndManifest(ctx context.Context, lockFiles []scanner.LockFile, state *runState) []types.Package {
+	if len(lockFiles) == 0 {
+		return nil
+	}
+
+	type job struct {
+		lf  scanner.LockFile
+		idx int
+	}
+
+	workers := a.workers
+	if workers > len(lockFiles) {
+		workers = len(lockFiles)
+	}
+	if workers <= 0 {
+		workers = 1
+	}
+
+	jobs := make(chan job)
+	results := make(chan result, len(lockFiles))
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				if ctx.Err() != nil {
+					results <- result{idx: j.idx}
+					continue
+				}
+				r := result{idx: j.idx, path: j.lf.Path}
+				p := a.parserFor(j.lf.Basename)
+				if p == nil {
+					a.warnf("no parser for %s", j.lf.Path)
+				} else {
+					parsed, err := p.Parse(j.lf.Path)
+					if err != nil {
+						a.warnf("parse %s: %v", j.lf.Path, err)
+					} else {
+						r.pkgs = parsed
+					}
+				}
+				if a.manifestRead != nil {
+					deps, err := a.manifestRead.Read(j.lf.Path)
+					if err != nil {
+						if a.bestEffort {
+							msg := fmt.Sprintf("manifest read %s: %v", j.lf.Path, err)
+							a.warnf("%s", msg)
+							state.appendWarning(msg)
+							// Leave deps nil → DepKind="" for the group.
+						} else {
+							state.setFatal(fmt.Errorf("aggregator: manifest %s: %w", j.lf.Path, err))
+						}
+					} else if deps != nil {
+						r.deps = deps
+						r.hadDeps = true
+					}
+					// deps == nil && err == nil: orphan lockfile (no
+					// sibling manifest). Not an error; leave deps nil.
+				}
+				results <- r
+			}
+		}()
+	}
+	for i, lf := range lockFiles {
+		select {
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			close(results)
+			return drainPackages(results)
+		case jobs <- job{lf: lf, idx: i}:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	close(results)
+
+	// Reassemble in stable lockFiles order so output is deterministic.
+	ordered := make([]result, len(lockFiles))
+	for r := range results {
+		ordered[r.idx] = r
+	}
 	out := make([]types.Package, 0, len(lockFiles)*16)
-	for _, lf := range lockFiles {
-		if ctx.Err() != nil {
-			return out
+	for _, r := range ordered {
+		out = append(out, r.pkgs...)
+		if r.hadDeps && r.path != "" {
+			state.mu.Lock()
+			state.directDeps[r.path] = r.deps
+			state.mu.Unlock()
 		}
-		p := a.parserFor(lf.Basename)
-		if p == nil {
-			a.warnf("no parser for %s", lf.Path)
-			continue
-		}
-		parsed, err := p.Parse(lf.Path)
-		if err != nil {
-			a.warnf("parse %s: %v", lf.Path, err)
-			continue
-		}
-		out = append(out, parsed...)
 	}
 	return out
+}
+
+// drainPackages flushes the result channel after a context-cancel
+// short-circuit. It preserves no ordering — the caller has already
+// decided to bail.
+func drainPackages(results chan result) []types.Package {
+	out := []types.Package{}
+	for r := range results {
+		out = append(out, r.pkgs...)
+	}
+	return out
+}
+
+// result is hoisted to package scope so drainPackages can reference it.
+type result struct {
+	idx     int
+	pkgs    []types.Package
+	path    string
+	deps    manifest.DirectDeps
+	hadDeps bool
 }
 
 // parserFor returns the first registered parser that claims basename.
@@ -257,10 +533,10 @@ func (a *Aggregator) Enrich(ctx context.Context, pkgs []types.Package) ([]types.
 		latest    []string
 		eols      []*types.EOLStatus
 
-		wg      sync.WaitGroup
-		errMu   sync.Mutex
-		firstE  error
-		setErr  = func(e error) {
+		wg     sync.WaitGroup
+		errMu  sync.Mutex
+		firstE error
+		setErr = func(e error) {
 			if e == nil {
 				return
 			}
@@ -350,6 +626,143 @@ func (a *Aggregator) Enrich(ctx context.Context, pkgs []types.Package) ([]types.
 		}
 	}
 	return out, nil
+}
+
+// decorate runs the second enrichment wave: a single EPSS batch call
+// followed by per-vulnerability EPSS/KEV stamping and per-result
+// RiskScore / DepKind / UpgradeRiskClass computation.
+//
+// Failures in this wave never abort the run when BestEffort=true; they
+// are logged as warnings and the affected fields keep their zero
+// values. When BestEffort=false an EPSS error is recorded as a
+// warning but the run still completes — fail-fast for CVE/Version/EOL
+// is preserved upstream in Enrich; decoration is intentionally lenient
+// because partial data is still useful (CVSS-only verdict).
+//
+// When BestEffort=false the first EPSS/KEV error is returned to the
+// caller (Run) which surfaces it as a Run failure — matching the
+// pre-actionability fail-fast contract for opt-in callers.
+func (a *Aggregator) decorate(ctx context.Context, results []types.EnrichedResult, state *runState) error {
+	// --- EPSS batch ---------------------------------------------------
+	epssScores := map[string]float64{}
+	if a.epss != nil {
+		// Gather unique CVE IDs across all vulns.
+		ids := gatherCVEIDs(results)
+		if len(ids) > 0 && ctx.Err() == nil {
+			scores, err := a.epss.Scores(ctx, ids)
+			switch {
+			case err == nil:
+				epssScores = scores
+			case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+				// Honour cancellation silently — the caller already
+				// observed the cancel via ctx.
+				return ctx.Err()
+			default:
+				if !a.bestEffort {
+					return fmt.Errorf("aggregator: epss: %w", err)
+				}
+				state.markEnrichSkipped()
+				msg := fmt.Sprintf("EPSS lookup failed (best-effort): %v", err)
+				a.warnf("%s", msg)
+				state.appendWarning(msg)
+				// epssScores stays empty → per-vuln EPSSScore stays 0.
+			}
+		}
+	} else {
+		// EPSS disabled — flag enrichSkipped so the verdict banner can
+		// note the CVSS-only baseline.
+		state.markEnrichSkipped()
+	}
+
+	// --- KEV-disabled fast-path ---------------------------------------
+	if a.kev == nil {
+		state.markEnrichSkipped()
+	}
+
+	// --- Per-vuln decoration (EPSS, KEV) ------------------------------
+	for ri := range results {
+		r := &results[ri]
+		for vi := range r.Vulnerabilities {
+			v := &r.Vulnerabilities[vi]
+			if s, ok := epssScores[v.ID]; ok {
+				v.EPSSScore = s
+			}
+			if a.kev != nil && v.ID != "" {
+				listed, err := a.kev.Listed(ctx, v.ID)
+				if err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return ctx.Err()
+					}
+					if !a.bestEffort {
+						return fmt.Errorf("aggregator: kev %s: %w", v.ID, err)
+					}
+					// Per-CVE KEV miss → record once per run, keep going.
+					state.markEnrichSkipped()
+					a.warnf("KEV lookup %s: %v", v.ID, err)
+					continue
+				}
+				v.KEVListed = listed
+			}
+		}
+	}
+
+	// --- Per-result decoration (DepKind, UpgradeRiskClass, RiskScore) -
+	for ri := range results {
+		r := &results[ri]
+
+		// DepKind: orphan lockfile (no manifest read) → "".
+		if a.manifestRead != nil {
+			state.mu.Lock()
+			deps, ok := state.directDeps[r.Package.LockFile]
+			state.mu.Unlock()
+			if ok {
+				if deps[r.Package.Name] {
+					r.DepKind = risk.DepKindDirect
+				} else {
+					r.DepKind = risk.DepKindTransitive
+				}
+			}
+			// !ok → group is orphan; leave DepKind="".
+		}
+
+		// UpgradeRiskClass — only meaningful when there's a suggested fix.
+		if r.SuggestedFix != "" {
+			r.UpgradeRiskClass = string(semver.Classify(r.Package.Version, r.SuggestedFix))
+		}
+
+		// RiskScore = max across vulns.
+		var maxScore float64
+		for vi := range r.Vulnerabilities {
+			s := risk.Score(r.Vulnerabilities[vi], r.Vulnerabilities[vi].KEVListed, r.DepKind)
+			if s > maxScore {
+				maxScore = s
+			}
+		}
+		r.RiskScore = maxScore
+	}
+	return nil
+}
+
+// gatherCVEIDs returns the distinct, non-empty CVE IDs referenced by
+// any vulnerability in results, in stable first-seen order so the EPSS
+// query is deterministic across runs.
+func gatherCVEIDs(results []types.EnrichedResult) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, 16)
+	for ri := range results {
+		for vi := range results[ri].Vulnerabilities {
+			id := strings.TrimSpace(results[ri].Vulnerabilities[vi].ID)
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // syntheticFix wraps a "latest version" into a single Vulnerability so
@@ -542,13 +955,49 @@ func dedupPackages(pkgs []types.Package) []types.Package {
 }
 
 // assemble fills report.Ecosystems and report.Summary from results.
-// Results are appended in their pre-existing order; ecosystem-internal
-// sorting is the renderer's responsibility (it owns the human display
-// policy).
-func assemble(report *types.ScanReport, results []types.EnrichedResult) {
+// Results are appended in their pre-existing (risk-sorted) order;
+// downstream renderers may apply their own per-section policy on top.
+//
+// now and warnMonths drive the 4-bucket EOL urgency breakdown
+// (EOLExpired / EOLWarnSoon / EOLSupported / EOLUnknown) via the
+// types.EOLStatus.Urgency helper. The same call sets each result's
+// UrgencyRank so renderers (text/pdf/docx/json) can sort and bucket
+// rows without re-injecting the clock. EOLRuntimes retains its
+// pre-eol-enrichment semantics (unique products with EOL=true) for
+// backward compat with consumers of v0.1.x JSON.
+func assemble(report *types.ScanReport, results []types.EnrichedResult, now time.Time, warnMonths int) {
 	eolProducts := map[string]struct{}{}
-	for _, r := range results {
-		report.Ecosystems[r.Package.Ecosystem] = append(report.Ecosystems[r.Package.Ecosystem], r)
+	// Reset every bucket so a freshly-zeroed Summary still has
+	// deterministic counts when results is empty.
+	report.Summary.EOLExpired = 0
+	report.Summary.EOLWarnSoon = 0
+	report.Summary.EOLSupported = 0
+	report.Summary.EOLUnknown = 0
+	for i := range results {
+		r := &results[i]
+
+		// Classify EOL urgency once and stamp the per-result rank so
+		// downstream renderers reuse it instead of recomputing with a
+		// drifted clock. Nil EOL → zero-value EOLStatus → UrgencyUnknown
+		// (Product=="" branch in the helper).
+		var status types.EOLStatus
+		if r.EOL != nil {
+			status = *r.EOL
+		}
+		urg := status.Urgency(now, warnMonths)
+		r.UrgencyRank = int(urg)
+		switch urg {
+		case types.UrgencyExpired:
+			report.Summary.EOLExpired++
+		case types.UrgencyWarn:
+			report.Summary.EOLWarnSoon++
+		case types.UrgencySupported:
+			report.Summary.EOLSupported++
+		default:
+			report.Summary.EOLUnknown++
+		}
+
+		report.Ecosystems[r.Package.Ecosystem] = append(report.Ecosystems[r.Package.Ecosystem], *r)
 
 		report.Summary.TotalPackages++
 		report.Summary.TotalVulnerabilities += len(r.Vulnerabilities)
@@ -576,3 +1025,4 @@ func assemble(report *types.ScanReport, results []types.EnrichedResult) {
 		}
 	}
 }
+

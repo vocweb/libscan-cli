@@ -19,6 +19,10 @@
 dist/
 bin/
 
+# compiled libscan binaries (built artifacts, not source)
+/libscan
+/src/libscan
+
 # production
 /build
 

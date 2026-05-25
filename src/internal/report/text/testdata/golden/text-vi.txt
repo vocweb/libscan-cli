@@ -1,0 +1,38 @@
+Báo cáo libscan
+  đường dẫn quét: /tmp/repo
+  thời điểm tạo: 2026-05-24T10:00:00Z
+  tổng cộng: 3 gói, 2 lỗ hổng (NGHIÊM TRỌNG=1 CAO=1 TRUNG BÌNH=0 THẤP=0 KHÔNG XÁC ĐỊNH=0)
+  bản nâng cấp khả dụng: 0
+  runtime đã EOL: 0
+
+KẾT LUẬN: [BLOCK]
+Reason: 1 vulnerability at or above CVSS 9.0
+CHẶN: 1 | CẦN XEM XÉT: 2 | AN TOÀN: 3
+
+⚠ manifest not found for /tmp/a
+
+  chú thích:  ■ NGHIÊM TRỌNG  ■ CAO  ■ TRUNG BÌNH  ■ THẤP  ■ KHÔNG XÁC ĐỊNH
+
+== package-lock.json ==
+┌──────────────────────────────┬────────────┬────────────┬────────────┬────────────────┬────────────────┬───────┬─────┬────────────┐
+│ TÊN                          │ HIỆN TẠI   │ MỚI NHẤT   │ MỨC ĐỘ / CVE │ EOL / CHU KỲ   │ SỬA / RỦI RO   │ EPSS  │ KEV │ PHỤ THUỘC  │
+├──────────────────────────────┼────────────┼────────────┼────────────┼────────────────┼────────────────┼───────┼─────┼────────────┤
+│ block-pkg                    │ 1.0.0      │ 2.0.0      │ NGHIÊM TRỌNG │ -              │ 2.0.0          │ 0.42  │ ⚠   │ trực tiếp  │
+│                              │            │            │ 1          │ -              │ major          │       │     │            │
+│ review-a                     │ 1.0.0      │ 1.1.0      │ CAO        │ -              │ 1.1.0          │ không có │     │ bắc cầu    │
+│                              │            │            │ 1          │ -              │ minor          │       │     │            │
+│ review-b                     │ 1.0.0      │ 1.0.1      │ -          │ -              │ -              │ không có │     │ —          │
+│                              │            │            │ 0          │ -              │ —              │       │     │            │
+└──────────────────────────────┴────────────┴────────────┴────────────┴────────────────┴────────────────┴───────┴─────┴────────────┘
+
+Thuật ngữ:
+  SEV — mức độ nghiêm trọng (NGHIÊM TRỌNG > CAO > TRUNG BÌNH > THẤP)
+  FIX — đã có phiên bản sửa lỗi từ thượng nguồn
+  EOL — runtime đã hết vòng đời hỗ trợ
+  EPSS — Hệ thống chấm điểm dự đoán khai thác (0..1)
+  KEV — Danh mục lỗ hổng đã bị khai thác đã biết của CISA
+  DEP — phụ thuộc trực tiếp / bắc cầu
+  RISK — điểm rủi ro tổng hợp (mức độ + EPSS + KEV)
+  VERDICT — khuyến nghị hành động AN TOÀN / CẦN XEM XÉT / CHẶN
+
+─── kết thúc báo cáo ───

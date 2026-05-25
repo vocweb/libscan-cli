@@ -34,17 +34,22 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/vocweb/libscan-cli/src/internal/aggregator"
+	"github.com/vocweb/libscan-cli/src/internal/analyze/manifest"
+	"github.com/vocweb/libscan-cli/src/internal/analyze/verdict"
 	"github.com/vocweb/libscan-cli/src/internal/config"
+	"github.com/vocweb/libscan-cli/src/internal/enrich/epss"
+	"github.com/vocweb/libscan-cli/src/internal/enrich/kev"
 	"github.com/vocweb/libscan-cli/src/internal/httpclient"
+	"github.com/vocweb/libscan-cli/src/internal/i18n"
 	"github.com/vocweb/libscan-cli/src/internal/parser"
 	composerparser "github.com/vocweb/libscan-cli/src/internal/parser/composer"
 	npmparser "github.com/vocweb/libscan-cli/src/internal/parser/npm"
 	pnpmparser "github.com/vocweb/libscan-cli/src/internal/parser/pnpm"
 	yarnparser "github.com/vocweb/libscan-cli/src/internal/parser/yarn"
 	"github.com/vocweb/libscan-cli/src/internal/report"
-	docxreport "github.com/vocweb/libscan-cli/src/internal/report/docx"
-	jsonreport "github.com/vocweb/libscan-cli/src/internal/report/json"
-	pdfreport "github.com/vocweb/libscan-cli/src/internal/report/pdf"
+	_ "github.com/vocweb/libscan-cli/src/internal/report/docx"
+	_ "github.com/vocweb/libscan-cli/src/internal/report/json"
+	_ "github.com/vocweb/libscan-cli/src/internal/report/pdf"
 	textreport "github.com/vocweb/libscan-cli/src/internal/report/text"
 	"github.com/vocweb/libscan-cli/src/internal/source"
 	endoflifesource "github.com/vocweb/libscan-cli/src/internal/source/endoflife"
@@ -77,6 +82,16 @@ func newUserError(err error) error {
 	return &userError{err: err}
 }
 
+// policyExitError signals a successful scan whose verdict tripped the
+// configured --fail-on policy (PRD §7). It carries the exit code that
+// Execute should return; mapError treats it as non-fatal (no "error:"
+// prefix on stderr) but still surfaces the chosen integer.
+type policyExitError struct{ code int }
+
+func (p *policyExitError) Error() string {
+	return fmt.Sprintf("libscan: verdict policy exit %d", p.code)
+}
+
 // flagSet holds the values populated by cobra.PersistentFlags. Pointer
 // fields are intentional: nil = "user did not pass this flag", which
 // lets config.Load distinguish "default" from "explicit empty string".
@@ -88,19 +103,33 @@ type flagSet struct {
 	workers    int
 	timeout    int
 	color      string
+	lang       string
 	noLow      bool
 	showVer    bool
 
+	// Actionability flags (T02).
+	blockCVSS       float64
+	warnCVSS        float64
+	offlineSkipEPSS bool
+	failOn          string
+	epssEndpoint    string
+
 	// changed mirrors cobra's Flag.Changed for each flag so we can
 	// promote only user-touched flags into config.Flags.
-	changedConfig   bool
-	changedScanPath bool
-	changedFormat   bool
-	changedOutput   bool
-	changedWorkers  bool
-	changedTimeout  bool
-	changedColor    bool
-	changedNoLow    bool
+	changedConfig          bool
+	changedScanPath        bool
+	changedFormat          bool
+	changedOutput          bool
+	changedWorkers         bool
+	changedTimeout         bool
+	changedColor           bool
+	changedLang            bool
+	changedNoLow           bool
+	changedBlockCVSS       bool
+	changedWarnCVSS        bool
+	changedOfflineSkipEPSS bool
+	changedFailOn          bool
+	changedEPSSEndpoint    bool
 }
 
 // Execute is the testable entrypoint invoked by main and by the
@@ -159,7 +188,13 @@ func newRootCmd(flags *flagSet, stdout, stderr io.Writer) *cobra.Command {
 			flags.changedWorkers = cmd.Flags().Changed("workers")
 			flags.changedTimeout = cmd.Flags().Changed("timeout")
 			flags.changedColor = cmd.Flags().Changed("color")
+			flags.changedLang = cmd.Flags().Changed("lang")
 			flags.changedNoLow = cmd.Flags().Changed("no-low")
+			flags.changedBlockCVSS = cmd.Flags().Changed("block-cvss")
+			flags.changedWarnCVSS = cmd.Flags().Changed("warn-cvss")
+			flags.changedOfflineSkipEPSS = cmd.Flags().Changed("offline-skip-epss")
+			flags.changedFailOn = cmd.Flags().Changed("fail-on")
+			flags.changedEPSSEndpoint = cmd.Flags().Changed("epss-endpoint")
 			return runRoot(cmd.Context(), flags, stdout, stderr)
 		},
 	}
@@ -171,7 +206,13 @@ func newRootCmd(flags *flagSet, stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().IntVar(&flags.workers, "workers", 8, "concurrent worker pool size for registry lookups")
 	cmd.Flags().IntVar(&flags.timeout, "timeout", 30, "per-request HTTP timeout in seconds")
 	cmd.Flags().StringVar(&flags.color, "color", "auto", "color mode for text output: auto | always | never")
+	cmd.Flags().StringVar(&flags.lang, "lang", "", "report language: en | ja | vi (default \"en\", case-insensitive)")
 	cmd.Flags().BoolVar(&flags.noLow, "no-low", false, "omit LOW severity findings from the report")
+	cmd.Flags().Float64Var(&flags.blockCVSS, "block-cvss", 9.0, "CVSS v3 threshold at or above which a finding is BLOCK")
+	cmd.Flags().Float64Var(&flags.warnCVSS, "warn-cvss", 7.0, "CVSS v3 threshold at or above which a finding is REVIEW")
+	cmd.Flags().BoolVar(&flags.offlineSkipEPSS, "offline-skip-epss", false, "skip best-effort EPSS / KEV enrichment (air-gapped CI)")
+	cmd.Flags().StringVar(&flags.failOn, "fail-on", "", "exit non-zero when verdict reaches this severity: REVIEW | BLOCK")
+	cmd.Flags().StringVar(&flags.epssEndpoint, "epss-endpoint", "", "override FIRST.org EPSS endpoint (https only)")
 	cmd.Flags().BoolVarP(&flags.showVer, "version", "v", false, "print version information and exit")
 
 	// Custom --version short-circuit so we render the same string we use
@@ -238,13 +279,39 @@ func runWithConfig(ctx context.Context, cfg *config.Config, stdout, stderr io.Wr
 		yarnparser.New(),
 	}
 
+	// Best-effort actionability enrichment: EPSS / KEV clients are wired
+	// unless the operator opts out via --offline-skip-epss. Failures in
+	// either are downgraded to warnings (BestEffort=true) so the scan
+	// still completes with a CVSS-only verdict baseline (PRD AC-005).
+	var epssSrc source.EPSSSource
+	var kevSrc source.KEVSource
+	if !cfg.Report.OfflineSkipEnrich {
+		epssSrc = epss.New(epss.Options{
+			Endpoint: cfg.Sources.EPSSEndpoint,
+			HTTP:     client,
+		})
+		kevSrc = kev.New(kev.Options{
+			Endpoint: cfg.Sources.KEVEndpoint,
+			HTTP:     client,
+		})
+	}
+
 	agg := aggregator.New(aggregator.Options{
-		Parsers:   parsers,
-		CVE:       cveSource,
-		Versions:  versionSources,
-		EOL:       eolSource,
-		EOLLookup: eolLookupFromConfig(cfg),
-		Workers:   cfg.Network.WorkerPoolSize,
+		Parsers:      parsers,
+		CVE:          cveSource,
+		Versions:     versionSources,
+		EOL:          eolSource,
+		EOLLookup:    eolLookupFromConfig(cfg),
+		Workers:      cfg.Network.WorkerPoolSize,
+		EPSS:         epssSrc,
+		KEV:          kevSrc,
+		ManifestRead: manifest.NewReader(),
+		Thresholds: verdict.Thresholds{
+			BlockCVSS: cfg.Report.BlockCVSS,
+			WarnCVSS:  cfg.Report.WarnCVSS,
+			FailOn:    cfg.Report.FailOn,
+		},
+		BestEffort: true,
 		Warnf: func(format string, args ...any) {
 			fmt.Fprintf(stderr, "warning: "+format+"\n", args...)
 		},
@@ -265,7 +332,7 @@ func runWithConfig(ctx context.Context, cfg *config.Config, stdout, stderr io.Wr
 	// Apply the [report] / --no-low filter before rendering.
 	rep = applyReportFilter(rep, cfg.Report)
 
-	renderer, err := pickRenderer(cfg.Output.Format, cfg.Output.Color)
+	renderer, err := pickRenderer(cfg.Output.Format, cfg.Output.Color, cfg.Output.Lang, cfg.Report.EOLWarnMonths)
 	if err != nil {
 		return newUserError(err)
 	}
@@ -289,11 +356,22 @@ func runWithConfig(ctx context.Context, cfg *config.Config, stdout, stderr io.Wr
 	if cfg.Output.Format == "text" {
 		// Best-effort: render summary to stdout too. Render errors are
 		// silently dropped because the file copy is the authoritative
-		// artifact and we already told the user where it lives.
-		summary := textreport.New("never")
-		_ = summary.Render(stdout, rep)
+		// artifact and we already told the user where it lives. The
+		// summary uses the same lang as the file artifact so the two
+		// outputs stay consistent.
+		if t, terr := i18n.Load(cfg.Output.Lang); terr == nil {
+			_ = textreport.NewWithWarnMonths(t, "never", cfg.Report.EOLWarnMonths).Render(stdout, rep)
+		} else {
+			_ = textreport.New("never").Render(stdout, rep)
+		}
 	}
 
+	// Apply --fail-on policy (PRD §7). When the verdict trips the
+	// selector we surface the desired exit code via policyExitError;
+	// mapError unwraps it without prefixing stderr with "error:".
+	if code := verdict.ExitCode(rep.Verdict.Decision, cfg.Report.FailOn); code != 0 {
+		return &policyExitError{code: code}
+	}
 	return nil
 }
 
@@ -320,6 +398,10 @@ func loadConfig(flags *flagSet) (*config.Config, error) {
 		v := flags.color
 		cf.Color = &v
 	}
+	if flags.changedLang {
+		v := flags.lang
+		cf.Lang = &v
+	}
 	if flags.changedTimeout {
 		v := flags.timeout
 		cf.TimeoutSeconds = &v
@@ -332,25 +414,52 @@ func loadConfig(flags *flagSet) (*config.Config, error) {
 		v := flags.noLow
 		cf.NoLowSeverity = &v
 	}
+	if flags.changedBlockCVSS {
+		v := flags.blockCVSS
+		cf.BlockCVSS = &v
+	}
+	if flags.changedWarnCVSS {
+		v := flags.warnCVSS
+		cf.WarnCVSS = &v
+	}
+	if flags.changedOfflineSkipEPSS {
+		v := flags.offlineSkipEPSS
+		cf.OfflineSkipEnrich = &v
+	}
+	if flags.changedFailOn {
+		v := flags.failOn
+		cf.FailOn = &v
+	}
+	if flags.changedEPSSEndpoint {
+		v := flags.epssEndpoint
+		cf.EPSSEndpoint = &v
+	}
 	return config.Load("", cf)
 }
 
-// pickRenderer maps a validated format string to a concrete Renderer.
-// The color mode is forwarded only to the text renderer; other formats
-// ignore it.
-func pickRenderer(format, color string) (report.Renderer, error) {
-	switch strings.ToLower(format) {
-	case "text":
-		return textreport.New(color), nil
-	case "json":
-		return jsonreport.New(), nil
-	case "docx":
-		return docxreport.New(), nil
-	case "pdf":
-		return pdfreport.New(), nil
-	default:
+// pickRenderer maps a validated format string to a concrete Renderer
+// bound to the configured language. The color mode is forwarded only
+// to the text renderer; other formats ignore it.
+//
+// json/docx/pdf go through report.PickRenderer (the factory registry
+// each renderer self-registers in its init()) so the translator
+// resolution path is identical to report.Render. text bypasses the
+// registry because its factory cannot carry the color mode — we build
+// the translator here and call NewWithTranslator directly.
+func pickRenderer(format, color, lang string, warnMonths int) (report.Renderer, error) {
+	t, err := i18n.Load(lang)
+	if err != nil {
+		return nil, fmt.Errorf("libscan: load translator: %w", err)
+	}
+	key := strings.ToLower(strings.TrimSpace(format))
+	if key == "text" {
+		return textreport.NewWithWarnMonths(t, color, warnMonths), nil
+	}
+	r, perr := report.PickRenderer(key, t)
+	if perr != nil {
 		return nil, fmt.Errorf("libscan: unknown report format %q", format)
 	}
+	return r, nil
 }
 
 // resolveOutputPath picks the on-disk destination for the report. An
@@ -566,9 +675,17 @@ func allDigits(s string) bool {
 
 // mapError translates a runRoot error into an exit code and writes a
 // human-readable message to stderr. A nil error returns exitOK.
+//
+// policyExitError is a successful-scan signal (verdict tripped
+// --fail-on): we return its embedded code without writing an "error:"
+// prefix, since nothing actually failed.
 func mapError(err error, stderr io.Writer) int {
 	if err == nil {
 		return exitOK
+	}
+	var pe *policyExitError
+	if errors.As(err, &pe) {
+		return pe.code
 	}
 	var ue *userError
 	if errors.As(err, &ue) {

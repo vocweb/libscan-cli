@@ -72,10 +72,21 @@ type Vulnerability struct {
 	FixedIn string `json:"fixedIn"`
 	// Reference is a canonical URL for the advisory.
 	Reference string `json:"reference"`
+	// EPSSScore is the FIRST.org EPSS exploit-probability score in
+	// [0.0, 1.0]; zero when unknown / not enriched.
+	EPSSScore float64 `json:"epssScore"`
+	// KEVListed is true when the advisory's CVE appears in CISA's
+	// Known Exploited Vulnerabilities catalog.
+	KEVListed bool `json:"kevListed"`
 }
 
 // EOLStatus describes the end-of-life status of a runtime / framework
 // (PHP, Node.js, Laravel, Next.js, ...) as returned by endoflife.date.
+//
+// Use the Urgency(now, warnMonths) helper (in eol_urgency.go) to
+// classify an EOLStatus into the ordered UrgencyUnknown / Supported /
+// Warn / Expired buckets used by the aggregator summary and by the
+// text/pdf/docx renderers for sort + cell rendering.
 type EOLStatus struct {
 	// Product is the endoflife.date product identifier (e.g. "php",
 	// "nodejs", "laravel").
@@ -117,6 +128,23 @@ type EnrichedResult struct {
 	// range across Vulnerabilities; empty when no upgrade is needed
 	// or no fix is published.
 	SuggestedFix string `json:"suggestedFix"`
+	// UpgradeRiskClass classifies the SuggestedFix delta from
+	// Package.Version under semver ("patch" | "minor" | "major" |
+	// "unknown"); empty when no fix exists.
+	UpgradeRiskClass string `json:"upgradeRiskClass"`
+	// DepKind reports whether the package is a direct dependency of
+	// the project ("direct") or pulled in transitively ("transitive");
+	// empty when no manifest reader was wired.
+	DepKind string `json:"depKind"`
+	// RiskScore is a composite ranking signal derived from severity,
+	// EPSS, KEV listing, and dep kind; higher = more actionable.
+	RiskScore float64 `json:"riskScore"`
+	// UrgencyRank is the numeric EOL urgency bucket (Unknown=0,
+	// Supported=1, Warn=2, Expired=3) computed at aggregation time
+	// from EOL via EOLStatus.Urgency(now, warnMonths). Renderers reuse
+	// this for sort + bucket display without re-injecting the clock.
+	// Zero when no EOL data attaches to the runtime.
+	UrgencyRank int `json:"urgencyRank"`
 }
 
 // Summary holds aggregate counts for a ScanReport. Counts are over all
@@ -135,7 +163,52 @@ type Summary struct {
 	// is true.
 	UpgradesAvailable int `json:"upgradesAvailable"`
 	// EOLRuntimes counts unique EOL products flagged in the report.
+	// Preserved with pre-eol-enrichment semantics: distinct products
+	// whose EOLStatus.EOL flag is true. Renderers that want the
+	// expired+warn breakdown should read EOLExpired / EOLWarnSoon.
 	EOLRuntimes int `json:"eolRuntimes"`
+	// EOLExpired counts EnrichedResults whose runtime urgency is
+	// UrgencyExpired (past EOL date, or EOL=true with unparseable
+	// date). Computed at aggregation time against a single injected
+	// clock so all four EOL counters are mutually consistent.
+	EOLExpired int `json:"eolExpired"`
+	// EOLWarnSoon counts results whose EOL date falls within the
+	// configured warn window (report.eol_warn_months). Zero when the
+	// warn window is disabled (warnMonths <= 0).
+	EOLWarnSoon int `json:"eolWarnSoon"`
+	// EOLSupported counts results whose EOL date is comfortably in
+	// the future (outside the warn window).
+	EOLSupported int `json:"eolSupported"`
+	// EOLUnknown counts results with no EOL data available (the
+	// package did not map onto an endoflife.date product, or upstream
+	// returned no record).
+	EOLUnknown int `json:"eolUnknown"`
+}
+
+// Verdict is the actionable decision derived from a ScanReport: a
+// single PASS / REVIEW / BLOCK call plus the inputs that produced it.
+// Renderers surface this so a PM can act without re-reading the table.
+type Verdict struct {
+	// Decision is one of "SAFE", "REVIEW", or "BLOCK".
+	Decision string `json:"decision"`
+	// Reason is a one-line human summary explaining the Decision.
+	Reason string `json:"reason"`
+	// BlockCount is the number of vulnerabilities whose CVSS meets or
+	// exceeds BlockCVSS (or which are KEV-listed when KEV is wired).
+	BlockCount int `json:"blockCount"`
+	// ReviewCount is the number of vulnerabilities at or above
+	// WarnCVSS but below BlockCVSS.
+	ReviewCount int `json:"reviewCount"`
+	// SafeCount is the number of vulnerabilities below WarnCVSS.
+	SafeCount int `json:"safeCount"`
+	// BlockCVSS is the CVSS threshold (inclusive) used for BLOCK.
+	BlockCVSS float64 `json:"blockCVSS"`
+	// WarnCVSS is the CVSS threshold (inclusive) used for REVIEW.
+	WarnCVSS float64 `json:"warnCVSS"`
+	// EnrichSkipped is true when EPSS/KEV/manifest enrichment was
+	// skipped (offline mode or best-effort failure); callers should
+	// treat the verdict as a CVSS-only baseline.
+	EnrichSkipped bool `json:"enrichSkipped"`
 }
 
 // ScanReport is the top-level artifact rendered by every Renderer.
@@ -149,4 +222,10 @@ type ScanReport struct {
 	Ecosystems map[Ecosystem][]EnrichedResult `json:"ecosystems"`
 	// Summary holds the aggregate counts.
 	Summary Summary `json:"summary"`
+	// Verdict is the assembled PASS/REVIEW/BLOCK decision for the run.
+	Verdict Verdict `json:"verdict"`
+	// Warnings collects non-fatal messages produced during the scan
+	// (e.g. best-effort enrichment failures). Omitted from JSON when
+	// empty to preserve pre-v0.2 output shape.
+	Warnings []string `json:"warnings,omitempty"`
 }

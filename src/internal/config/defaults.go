@@ -20,8 +20,23 @@ const (
 	DefaultPackagistEP     = "https://repo.packagist.org"
 	DefaultNPMEndpoint     = "https://registry.npmjs.org"
 	DefaultEndoflifeEP     = "https://endoflife.date"
+	DefaultEPSSEndpoint    = "https://api.first.org/data/v1/epss"
+	DefaultKEVEndpoint     = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 	DefaultIncludeLow      = true
 	DefaultIncludeNoCVE    = true
+	DefaultBlockCVSS       = 9.0
+	DefaultWarnCVSS        = 7.0
+	DefaultOfflineSkip     = false
+	DefaultFailOn          = ""
+	// DefaultEOLWarnMonths is the lookahead window (months) for the
+	// aggregator's EOL "warn" bucket. A runtime whose EOLDate falls
+	// within the next N months is classified "warn" (vs. "supported").
+	// 0 disables the warn bucket entirely.
+	DefaultEOLWarnMonths = 6
+	// DefaultLang is the canonical fallback locale (PRD §i18n AC-007).
+	// English is always shipped and always passes locale-load — so any
+	// unknown / unset value falls back here with a stderr warning.
+	DefaultLang = "en"
 
 	// DefaultConfigPath is the path config.Load probes when the caller
 	// did not pass an explicit --config flag. A missing file at this
@@ -69,6 +84,17 @@ var validColors = map[string]struct{}{
 	"never":  {},
 }
 
+// validLanguages enumerates UI / report locales. MUST stay in sync
+// with src/internal/i18n/locales/*.json — adding a new locale here
+// without shipping the JSON will fail i18n.Load at runtime. Unknown
+// values do NOT hard-fail config validation; they fall back to
+// DefaultLang with a stderr warning (PRD §i18n AC-007).
+var validLanguages = map[string]struct{}{
+	"en": {},
+	"ja": {},
+	"vi": {},
+}
+
 // Defaults returns a fully-populated Config with PRD §8 default
 // values. Used as the starting point for Load so any key missing
 // from the user's .ini transparently falls back to a sensible
@@ -86,6 +112,7 @@ func Defaults() *Config {
 			Format: DefaultFormat,
 			Output: DefaultOutput,
 			Color:  DefaultColor,
+			Lang:   DefaultLang,
 		},
 		Network: NetworkConfig{
 			TimeoutSeconds:      DefaultTimeoutSeconds,
@@ -94,14 +121,21 @@ func Defaults() *Config {
 			WorkerPoolSize:      DefaultWorkerPoolSize,
 		},
 		Sources: SourcesConfig{
-			OSVEndpoint:        DefaultOSVEndpoint,
-			PackagistEndpoint:  DefaultPackagistEP,
-			NPMEndpoint:        DefaultNPMEndpoint,
-			EndoflifeEndpoint:  DefaultEndoflifeEP,
+			OSVEndpoint:       DefaultOSVEndpoint,
+			PackagistEndpoint: DefaultPackagistEP,
+			NPMEndpoint:       DefaultNPMEndpoint,
+			EndoflifeEndpoint: DefaultEndoflifeEP,
+			EPSSEndpoint:      DefaultEPSSEndpoint,
+			KEVEndpoint:       DefaultKEVEndpoint,
 		},
 		Report: ReportConfig{
 			IncludeLowSeverity: DefaultIncludeLow,
 			IncludeNoCVE:       DefaultIncludeNoCVE,
+			BlockCVSS:          DefaultBlockCVSS,
+			WarnCVSS:           DefaultWarnCVSS,
+			OfflineSkipEnrich:  DefaultOfflineSkip,
+			FailOn:             DefaultFailOn,
+			EOLWarnMonths:      DefaultEOLWarnMonths,
 		},
 		EOLMappings: cloneEOLMappings(DefaultEOLMappings),
 	}
