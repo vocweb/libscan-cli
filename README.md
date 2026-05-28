@@ -34,24 +34,75 @@ hand-off reports to engineering leads or product managers.
 - **No CGO, no system libraries** — one statically linked binary per
   platform; cross-compiled releases via `goreleaser`.
 
+## Install
+
+Pre-built binaries are published for **macOS, Linux, and Windows**
+(x86_64 + arm64) on every tagged release.
+
+### macOS / Linux — Homebrew (recommended)
+
+```bash
+brew tap vocweb/tap
+brew install libscan
+```
+
+### Windows — Scoop (recommended)
+
+```powershell
+scoop bucket add vocweb https://github.com/vocweb/scoop-bucket
+scoop install libscan
+```
+
+### Any OS — `go install`
+
+Requires Go 1.23+ on the user's machine:
+
+```bash
+go install github.com/vocweb/libscan-cli/src/cmd/libscan@latest
+```
+
+### Any OS — download a release archive
+
+Grab the latest archive from the
+[Releases page](https://github.com/vocweb/libscan-cli/releases/latest)
+and drop the binary somewhere on your `PATH`.
+
+```bash
+# macOS / Linux — pick the archive matching your platform
+curl -sSL https://github.com/vocweb/libscan-cli/releases/latest/download/libscan-cli_<VERSION>_Darwin_arm64.tar.gz | tar xz
+sudo mv libscan /usr/local/bin/
+```
+
+```powershell
+# Windows PowerShell
+$ver = (Invoke-RestMethod https://api.github.com/repos/vocweb/libscan-cli/releases/latest).tag_name.TrimStart("v")
+$url = "https://github.com/vocweb/libscan-cli/releases/latest/download/libscan-cli_${ver}_Windows_x86_64.zip"
+Invoke-WebRequest $url -OutFile "$env:TEMP\libscan.zip"
+Expand-Archive "$env:TEMP\libscan.zip" -DestinationPath "$env:USERPROFILE\bin" -Force
+[Environment]::SetEnvironmentVariable("Path", $env:Path + ";$env:USERPROFILE\bin", "User")
+```
+
+### From source
+
+See [`BUILD.md`](./BUILD.md) for toolchain setup, cross-compilation,
+and running tests. TL;DR:
+
+```bash
+make build         # produces ./bin/libscan
+```
+
 ## Quick start
 
 ```bash
-# Build the binary (Go 1.23+ required — see BUILD.md for details).
-make build
-
 # Scan the current directory with default settings.
-./bin/libscan
+libscan
 
 # Scan a specific project and write a PDF report.
-./bin/libscan --scan-path=/var/www/app --format=pdf --output=report.pdf
+libscan --scan-path=/var/www/app --format=pdf --output=report.pdf
 
 # Fail the CI job when any finding is BLOCK-severity.
-./bin/libscan --format=json --fail-on=BLOCK
+libscan --format=json --fail-on=BLOCK
 ```
-
-For full build instructions (toolchain setup, cross-compilation,
-running tests) see [`BUILD.md`](./BUILD.md).
 
 ## Configuration
 
