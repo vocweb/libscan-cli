@@ -3,7 +3,7 @@
 `libscan` is a single-binary, dependency-light command-line scanner
 that audits a project's package manifests for known vulnerabilities,
 end-of-life runtimes, and stale dependencies — then writes a human or
-machine readable report.
+machine readable reports.
 
 It walks your source tree, parses lock files for the languages it
 understands, queries public security and release-cycle data sources,
