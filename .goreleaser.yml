@@ -74,3 +74,48 @@ release:
   draft: false
   prerelease: auto
   name_template: 'libscan-cli {{ .Tag }}'
+
+homebrew_casks:
+  - name: libscan
+    ids:
+      - default
+    repository:
+      owner: vocweb
+      name: homebrew-tap
+      branch: main
+      token: '{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}'
+      pull_request:
+        enabled: false
+    directory: Casks
+    url:
+      template: 'https://github.com/vocweb/libscan-cli/releases/download/{{ .Tag }}/{{ .ArtifactName }}'
+    commit_author:
+      name: goreleaserbot
+      email: bot@goreleaser.com
+    commit_msg_template: 'chore(brew): bump libscan to {{ .Tag }}'
+    homepage: 'https://github.com/vocweb/libscan-cli'
+    description: 'Scan PHP / Node.js projects for outdated and vulnerable dependencies (CVE + EOL).'
+    license: MIT
+    skip_upload: auto
+
+scoops:
+  - name: libscan
+    ids:
+      - default
+    repository:
+      owner: vocweb
+      name: scoop-bucket
+      branch: main
+      token: '{{ .Env.SCOOP_TAP_GITHUB_TOKEN }}'
+      pull_request:
+        enabled: false
+    directory: bucket
+    url_template: 'https://github.com/vocweb/libscan-cli/releases/download/{{ .Tag }}/{{ .ArtifactName }}'
+    commit_author:
+      name: goreleaserbot
+      email: bot@goreleaser.com
+    commit_msg_template: 'chore(scoop): bump libscan to {{ .Tag }}'
+    homepage: 'https://github.com/vocweb/libscan-cli'
+    description: 'Scan PHP / Node.js projects for outdated and vulnerable dependencies (CVE + EOL).'
+    license: MIT
+    skip_upload: auto
